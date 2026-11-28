@@ -3,9 +3,10 @@ import { h, modal, toast, progress, pickFiles, fmtDate } from './ui.js';
 import { openPdf, closePdf, renderPdfPageImage, normalizeImage, PdfSource, ImageSource, bitmapFromBlob } from './plansource.js';
 import { PlanViewer, PIN_STYLE, pinLabel } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
+import { prepareExport, savePart, importParts, PART_LIMIT } from './exportjob.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.1.5-stage1';
+export const APP_VERSION = '0.2.0';
 const root = document.getElementById('app');
 
 const S = {
@@ -37,7 +38,10 @@ async function showHome() {
         h('div', { class: 'muted' }, [j.site, j.projectNo].filter(Boolean).join(' · ') || '—'),
         h('div', { class: 'muted small' },
           `${count('S')} photo pins · ${count('R')} 360 · ${count('V')} video · ${media.length} files · ${fmtBytes(bytes)}`),
-        h('div', { class: 'muted small' }, 'Updated ' + fmtDate(j.updated))),
+        h('div', { class: 'muted small' }, 'Updated ' + fmtDate(j.updated)),
+        h('div', { class: 'small ' + (j.exportedAt && j.exportedAt >= j.updated ? 'ok' : 'warn-text') },
+          j.exportedAt ? (j.exportedAt >= j.updated ? 'Exported ' + fmtDate(j.exportedAt) : 'Changed since last export (' + fmtDate(j.exportedAt) + ')')
+            : 'Not exported yet')),
       h('span', { class: 'chev' }, '›'));
   }) : [h('div', { class: 'empty' }, 'No jobs yet. Create one to import a floor plan.')];
 
@@ -45,6 +49,7 @@ async function showHome() {
     h('header', { class: 'topbar' },
       h('h1', {}, 'Site Photo Pins'),
       h('div', { class: 'spacer' }),
+      h('button', { class: 'btn', onclick: importFlow }, 'Import job'),
       h('button', { class: 'btn', onclick: () => manageTemplates() }, 'Field templates'),
       h('button', { class: 'btn primary', onclick: newJob }, '+ New job')),
     h('main', { class: 'home' },
@@ -52,8 +57,8 @@ async function showHome() {
         h('strong', {}, "Don't delete the Home Screen icon. "),
         'Removing it also deletes everything stored in it, including all your jobs and photos.'),
       h('div', { class: 'notice' },
-        h('strong', {}, 'Stage 1 test build. '),
-        'Report and export are not built yet, so anything captured here exists only on this iPad. Test with non-sensitive material only.'),
+        h('strong', {}, 'Test build. '),
+        'Export a job to Files (Job → Export job) to keep a copy off this iPad. The printable report is not built yet. Test with non-sensitive material only.'),
       ...list,
       h('div', { class: 'storage muted small' },
         est ? `Storage used: ${fmtBytes(est.usage)} of ${fmtBytes(est.quota)} available to this app. ` : '',
@@ -615,6 +620,7 @@ function editJobInfo() {
     ...keys.map(([k, label]) => h('label', { class: 'field' }, h('span', {}, label),
       h('input', { type: 'text', value: v[k], oninput: e => { v[k] = e.target.value; } }))),
     h('div', { class: 'stack' },
+      h('button', { class: 'btn primary', onclick: () => { close(); exportFlow(); } }, 'Export job (save to Files)'),
       h('button', { class: 'btn', onclick: async () => {
         const nf = await editFields(`Pin fields — ${j.name}`, j.fields);
         if (!nf) return;
@@ -656,6 +662,76 @@ function showPinList() {
     h('span', { class: 'muted small' }, sheetName(p.sheetId)),
     h('span', { class: 'muted small' }, `${counts[p.id] || 0} file(s)`)))) : h('p', { class: 'muted' }, 'No pins yet.');
   const close = modal(`Pins (${pins.length})`, body, [{ label: 'Done', primary: true, onClick: c => c() }], { wide: true });
+}
+
+/* ======================= Export / import ======================= */
+
+async function exportFlow() {
+  const job = S.job;
+  const bytes = S.media.reduce((t, m) => t + (m.size || 0), 0);
+  const estParts = Math.max(1, Math.ceil(bytes / PART_LIMIT));
+  modal('Export job', h('div', {},
+    h('p', {}, `${S.pins.length} pins, ${S.media.length} files, about ${fmtBytes(bytes)}. This will make ${estParts > 1 ? `about ${estParts} ZIP parts` : 'one ZIP file'}.`),
+    h('p', { class: 'muted' }, 'Gaps in pin numbers are closed first (for example S-004 becomes S-003 if S-003 was deleted).'),
+    h('p', { class: 'muted' }, 'Keep the app open while the export is prepared.')), [
+    { label: 'Cancel', onClick: c => c() },
+    { label: 'Prepare export', primary: true, onClick: async c => {
+      c();
+      const prog = progress('Preparing export');
+      let result;
+      try {
+        result = await prepareExport(job, APP_VERSION, (t, f) => prog.set(t, f));
+      } catch (e) {
+        prog.close(); console.error(e); toast('Export failed: ' + e.message, 6000); return;
+      }
+      prog.close();
+      showExportParts(job, result);
+    } },
+  ]);
+}
+
+function showExportParts(job, { parts, summary }) {
+  const saved = new Set();
+  const list = h('div', { class: 'stack' });
+  const render = () => list.replaceChildren(...parts.map((f, i) => h('div', { class: 'list-row' },
+    h('div', { class: 'grow' }, h('strong', {}, parts.length > 1 ? `Part ${i + 1} of ${parts.length}` : 'Export file'),
+      h('div', { class: 'muted small' }, `${f.name} · ${fmtBytes(f.size)}`)),
+    saved.has(i) ? h('span', { class: 'ok' }, '✓ Saved') : null,
+    h('button', { class: 'btn' + (saved.has(i) ? '' : ' primary'), onclick: async () => {
+      try {
+        const r = await savePart(f);
+        if (r !== 'cancelled') { saved.add(i); render(); }
+      } catch (e) { console.error(e); toast('Could not save: ' + e.message, 6000); }
+    } }, saved.has(i) ? 'Save again' : 'Save'))));
+  render();
+  modal('Save export', h('div', {},
+    h('p', {}, `${summary.files} files checked. Tap Save for each part, choose "Save to Files", and pick a folder (for example On My iPad or OneDrive).`),
+    h('p', { class: 'muted small' }, 'Keep all parts in the same folder. Every part is needed to restore the job.'),
+    list), [
+    { label: 'Close', onClick: c => { c(); openJob(job.id, S.sheet && S.sheet.id); } },
+    { label: "I've saved all parts", primary: true, onClick: async c => {
+      if (saved.size < parts.length && !confirm(`Only ${saved.size} of ${parts.length} part(s) were saved here. Mark the job as exported anyway?`)) return;
+      job.exportedAt = Date.now() + 1;
+      await put('jobs', job);
+      c(); toast('Job marked as exported');
+      openJob(job.id, S.sheet && S.sheet.id);
+    } },
+  ], { wide: true });
+}
+
+async function importFlow() {
+  const files = await pickFiles({ accept: '.zip,application/zip', multiple: true });
+  if (!files.length) return;
+  const prog = progress('Importing job');
+  try {
+    const r = await importParts(files, (t, f) => prog.set(t, f));
+    prog.close();
+    toast(`Imported "${r.name}" (${r.files} files verified)`, 4000);
+    openJob(r.jobId);
+  } catch (e) {
+    prog.close(); console.error(e);
+    modal('Import failed', h('p', {}, e.message), [{ label: 'OK', primary: true, onClick: c => c() }]);
+  }
 }
 
 /* ======================= Boot ======================= */
