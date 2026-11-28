@@ -8,9 +8,11 @@ export const STARTER_TEMPLATE = {
   id: 'tpl_general',
   name: 'General Site Assessment',
   fields: [
-    { key: 'room', label: 'Room Number', type: 'text', sticky: true },
     { key: 'floor', label: 'Floor', type: 'select', options: ['Basement', '1st', '2nd', '3rd', 'Roof'], sticky: true },
-    { key: 'category', label: 'Category', type: 'select', options: ['TR', 'ER', 'Pathway', 'Deficiency', 'General'], sticky: false },
+    { key: 'room', label: 'Room Number', type: 'text', sticky: true },
+    { key: 'door', label: 'Door Number', type: 'text', sticky: false },
+    { key: 'category', label: 'Category', type: 'select', options: ['TR', 'ER', 'Pathway', 'Deficiency', 'General',
+      'ePACS Headend', 'ePACS Node', 'ePACS Door', 'VSS Headend', 'VSS Node', 'VSS Camera'], sticky: false },
     { key: 'condition', label: 'Condition', type: 'select', options: ['Good', 'Fair', 'Poor'], sticky: false },
     { key: 'followup', label: 'Follow-up Required', type: 'checkbox', sticky: false },
   ],
@@ -20,6 +22,34 @@ export async function ensureTemplates() {
   const t = await all('templates');
   if (!t.length) await put('templates', STARTER_TEMPLATE);
   return all('templates');
+}
+
+// One-time update (v0.1.2): Floor, Room Number, Door Number first; ePACS/VSS categories.
+function applyFieldUpdate(fields) {
+  const lead = ['floor', 'room', 'door'];
+  const byKey = k => fields.find(f => f.key === k) || STARTER_TEMPLATE.fields.find(f => f.key === k);
+  const head = lead.map(k => byKey(k)).filter(Boolean).map(f => ({ ...f }));
+  const rest = fields.filter(f => !lead.includes(f.key));
+  const cat = rest.find(f => f.key === 'category');
+  if (cat) {
+    const add = STARTER_TEMPLATE.fields.find(f => f.key === 'category').options;
+    cat.options = [...(cat.options || []), ...add.filter(o => !(cat.options || []).includes(o))];
+  }
+  return [...head, ...rest];
+}
+
+export async function migrateFields() {
+  const flag = await get('settings', 'migr_fields_0_1_2');
+  if (flag) return;
+  for (const t of await all('templates')) {
+    if (t.id === STARTER_TEMPLATE.id) { t.fields = applyFieldUpdate(t.fields); await put('templates', t); }
+  }
+  for (const j of await all('jobs')) {
+    if (j.templateName === STARTER_TEMPLATE.name || j.templateId === STARTER_TEMPLATE.id) {
+      j.fields = applyFieldUpdate(j.fields); await put('jobs', j);
+    }
+  }
+  await put('settings', { key: 'migr_fields_0_1_2', at: Date.now() });
 }
 
 export function cloneFields(fields) {
@@ -115,14 +145,24 @@ export async function manageTemplates() {
 }
 
 // Render inputs for a pin's field values. onChange(key, value) is called on edits.
-export function fieldInputs(fields, values, onChange) {
+export function fieldInputs(fields, values, onChange, onAddOption) {
   return fields.map(f => {
     const v = values[f.key];
     let input;
     if (f.type === 'select') {
-      input = h('select', { onchange: e => onChange(f, e.target.value) },
+      input = h('select', { onchange: async e => {
+        if (e.target.value === '__add__') {
+          const opt = (prompt(`New ${f.label} option`) || '').trim();
+          if (!opt) { e.target.value = v ?? ''; return; }
+          if (onAddOption) await onAddOption(f, opt);
+          else { f.options = [...(f.options || []), opt]; onChange(f, opt); }
+          return;
+        }
+        onChange(f, e.target.value);
+      } },
         h('option', { value: '' }, '—'),
-        ...(f.options || []).map(o => h('option', { value: o, selected: v === o }, o)));
+        ...(f.options || []).map(o => h('option', { value: o, selected: v === o }, o)),
+        h('option', { value: '__add__' }, '+ Add new option…'));
       if (v && !(f.options || []).includes(v)) input.append(h('option', { value: v, selected: true }, v));
     } else if (f.type === 'checkbox') {
       input = h('input', { type: 'checkbox', checked: !!v, onchange: e => onChange(f, e.target.checked) });

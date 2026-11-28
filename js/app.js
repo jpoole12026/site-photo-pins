@@ -3,9 +3,9 @@ import { h, modal, toast, progress, pickFiles, fmtDate } from './ui.js';
 import { openPdf, closePdf, renderPdfPageImage, normalizeImage, PdfSource, ImageSource, bitmapFromBlob } from './plansource.js';
 import { PlanViewer, PIN_STYLE, pinLabel } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
-import { ensureTemplates, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
+import { ensureTemplates, migrateFields, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.1.1-stage1';
+export const APP_VERSION = '0.1.2-stage1';
 const root = document.getElementById('app');
 
 const S = {
@@ -78,7 +78,7 @@ async function newJob() {
       const job = {
         id: uid('j_'), name: v.name.trim(), site: v.site.trim(), address: v.address.trim(), projectNo: v.projectNo.trim(),
         preparedBy: v.preparedBy.trim(), surveyDates: v.surveyDates.trim(), reportTitle: 'Site Photo Documentation',
-        fields: cloneFields(tpl.fields), templateName: tpl.name, sticky: {}, counters: { S: 0, R: 0, V: 0 },
+        fields: cloneFields(tpl.fields), templateId: tpl.id, templateName: tpl.name, sticky: {}, counters: { S: 0, R: 0, V: 0 },
         fade: 1, reduction: 0.5, created: Date.now(), updated: Date.now(),
       };
       await put('jobs', job);
@@ -285,6 +285,18 @@ async function renderPin() {
     pin.fields[f.key] = val;
     if (f.sticky) { S.job.sticky[f.key] = val; }
     await savePin(pin);
+  }, async (f, opt) => {
+    // Add a dropdown option to this job, and to the template the job came from.
+    const jf = S.job.fields.find(x => x.key === f.key);
+    if (jf && !(jf.options || []).includes(opt)) jf.options = [...(jf.options || []), opt];
+    const tpl = (await all('templates')).find(t => t.id === S.job.templateId || t.name === S.job.templateName);
+    const tf = tpl && tpl.fields.find(x => x.key === f.key);
+    if (tf && !(tf.options || []).includes(opt)) { tf.options = [...(tf.options || []), opt]; await put('templates', tpl); }
+    pin.fields[f.key] = opt;
+    if (f.sticky) S.job.sticky[f.key] = opt;
+    await savePin(pin);
+    renderPin();
+    toast(`Added "${opt}" to ${f.label}` + (tf ? ' (job and template)' : ''));
   });
 
   const notes = h('textarea', { rows: 4, placeholder: 'Notes (tap the keyboard mic to dictate)',
@@ -649,6 +661,7 @@ async function boot() {
   try {
     await openDB();
     await ensureTemplates();
+    await migrateFields();
   } catch (e) {
     root.replaceChildren(h('div', { class: 'empty' }, 'Storage is unavailable in this browser mode (private browsing?). ' + e.message));
     return;
