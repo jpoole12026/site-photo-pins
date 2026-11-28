@@ -6,9 +6,10 @@ import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
 import { prepareExport, savePart, importParts, PART_LIMIT, renumberJob } from './exportjob.js';
 import { buildReport, computeSections, estimatePages, REDUCTIONS } from './report.js';
 import { buildHtmlReport } from './htmlreport.js';
+import { generateTestJob } from './testjob.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, migrateIdLabels, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.4.1';
+export const APP_VERSION = '0.5.0';
 const root = document.getElementById('app');
 
 const S = {
@@ -69,7 +70,8 @@ async function showHome() {
         h('br'), 'Pin ID initials on this iPad: ', h('strong', {}, getDeviceCode() || 'not set'), ' ',
         h('button', { class: 'btn sm', onclick: () => { askDeviceCode(false); showHome(); } }, getDeviceCode() ? 'Change' : 'Set'),
         h('br'), `Version ${APP_VERSION} `,
-        h('button', { class: 'btn sm', onclick: checkForUpdate }, 'Check for update'))));
+        h('button', { class: 'btn sm', onclick: checkForUpdate }, 'Check for update'),
+        h('br'), h('button', { class: 'btn sm', style: { marginTop: '8px' }, onclick: stressTestFlow }, 'Generate stress-test job…'))));
 }
 
 async function newJob() {
@@ -751,11 +753,13 @@ async function reportFlow() {
     { label: 'HTML report (for PC)', onClick: async c => {
       c();
       const prog = progress('Building HTML report');
+      await keepAwake(true); const t0 = Date.now();
       try {
         const r = await buildHtmlReport(job, APP_VERSION, (t, f) => prog.set(t, f));
         prog.close();
+        keepAwake(false);
         showSaveFiles('HTML report ready', [
-          `${r.summary.files} files, ${fmtBytes(r.summary.bytes)}. Save every part, then upload them to SharePoint.`,
+          `${r.summary.files} files, ${fmtBytes(r.summary.bytes)}, built in ${Math.round((Date.now() - t0) / 1000)} s. Save every part, then upload them to SharePoint.`,
           'Readers download all parts, unzip them into the same folder, and double-click index.html (Edge or Chrome).',
         ], r.parts);
       } catch (e) {
@@ -765,15 +769,17 @@ async function reportFlow() {
     { label: 'Generate PDF', primary: true, onClick: async c => {
       c();
       const prog = progress('Building report');
+      await keepAwake(true); const t0 = Date.now();
       try {
         const r = await buildReport(job, { reductions, appVersion: APP_VERSION }, (t, f) => prog.set(t, f));
-        prog.close();
+        prog.close(); keepAwake(false);
+        r.seconds = Math.round((Date.now() - t0) / 1000);
         const d = new Date(); const pad = x => String(x).padStart(2, '0');
         const clean = t => (t || '').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_');
         const base = [clean(job.projectNo), clean(job.name)].filter(Boolean).join('_') || 'Site_Photo';
         const name = `${base}_Report_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.pdf`;
         const file = new File([r.bytes], name, { type: 'application/pdf' });
-        showReportReady(file, r.pages);
+        showReportReady(file, r.pages, r.seconds);
       } catch (e) {
         prog.close(); console.error(e); toast('Report failed: ' + e.message, 7000);
       }
@@ -797,10 +803,10 @@ function showSaveFiles(title, lines, files) {
   modal(title, h('div', {}, ...lines.map(l => h('p', {}, l)), list), [{ label: 'Done', primary: true, onClick: c => c() }], { wide: true });
 }
 
-function showReportReady(file, pages) {
+function showReportReady(file, pages, seconds) {
   let url = URL.createObjectURL(file);
   modal('Report ready', h('div', {},
-    h('p', {}, `${file.name} · ${pages} pages · ${fmtBytes(file.size)}`),
+    h('p', {}, `${file.name} · ${pages} pages · ${fmtBytes(file.size)}` + (seconds != null ? ` · built in ${seconds} s` : '')),
     h('p', { class: 'muted' }, 'Use Save / Share to email it or save it to Files. Preview / Print is for viewing and printing only: files shared from inside the preview lose their name.')), [
     { label: 'Preview / Print', onClick: () => { window.open(url, '_blank'); } },
     { label: 'Save / Share', primary: true, onClick: async () => {
@@ -829,12 +835,13 @@ async function exportFlow() {
       c();
       const prog = progress('Preparing export');
       let result;
+      await keepAwake(true);
       try {
         result = await prepareExport(job, APP_VERSION, (t, f) => prog.set(t, f));
       } catch (e) {
-        prog.close(); console.error(e); toast('Export failed: ' + e.message, 6000); return;
+        prog.close(); keepAwake(false); console.error(e); toast('Export failed: ' + e.message, 6000); return;
       }
-      prog.close();
+      prog.close(); keepAwake(false);
       showExportParts(job, result);
     } },
   ]);
@@ -894,6 +901,47 @@ async function checkForUpdate() {
   if (!w) { toast(`You have the latest version (${APP_VERSION})`); return; }
   toast('Downloading update…', 8000);
   // controllerchange (registered at boot) reloads the app once the new version takes over.
+}
+
+/* ======================= Stress test ======================= */
+
+let wakeLock = null;
+async function keepAwake(on) {
+  try {
+    if (on && navigator.wakeLock && !wakeLock) wakeLock = await navigator.wakeLock.request('screen');
+    if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+  } catch (e) { /* not supported or denied */ }
+}
+
+function stressTestFlow() {
+  const sizes = {
+    full: { pins: 150, photosPerPin: 4, panos: 20, label: 'Full size: 150 photo pins × 4 photos (600), 20 360s (about 3 GB)' },
+    small: { pins: 15, photosPerPin: 4, panos: 2, label: 'Small: 15 photo pins × 4 photos (60), 2 360s (about 300 MB)' },
+  };
+  let pick = 'small';
+  const body = h('div', {},
+    h('p', {}, 'Creates a synthetic job (42" × 30" CAD-style plan, placeholder photos at iPad camera size) to test report and export speed on this iPad. Videos are not included; add one or two real clips by hand if you want them in the test.'),
+    ...Object.entries(sizes).map(([k, v]) => h('label', { class: 'chk', style: { display: 'flex', margin: '8px 0' } },
+      h('input', { type: 'radio', name: 'stress', checked: k === pick, onchange: () => { pick = k; } }), v.label)),
+    h('p', { class: 'muted small' }, 'Keep the app open and the iPad plugged in. The full size takes several minutes and uses real storage; delete the job afterwards.'));
+  modal('Stress-test job', body, [
+    { label: 'Cancel', onClick: c => c() },
+    { label: 'Generate', primary: true, onClick: async c => {
+      c();
+      const prog = progress('Generating test job');
+      await keepAwake(true);
+      const t0 = Date.now();
+      try {
+        const job = await generateTestJob(sizes[pick], (t, f) => prog.set(t, f));
+        prog.close();
+        toast(`Test job created in ${Math.round((Date.now() - t0) / 1000)} s`, 5000);
+        openJob(job.id);
+      } catch (e) {
+        prog.close(); console.error(e);
+        modal('Generation stopped', h('p', {}, e.message + ' — the partial job is kept so you can delete it from the jobs screen.'), [{ label: 'OK', primary: true, onClick: x => { x(); showHome(); } }]);
+      } finally { keepAwake(false); }
+    } },
+  ]);
 }
 
 /* ======================= Boot ======================= */
