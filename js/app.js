@@ -3,10 +3,11 @@ import { h, modal, toast, progress, pickFiles, fmtDate } from './ui.js';
 import { openPdf, closePdf, renderPdfPageImage, normalizeImage, PdfSource, ImageSource, bitmapFromBlob } from './plansource.js';
 import { PlanViewer, PIN_STYLE, pinLabel } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
-import { prepareExport, savePart, importParts, PART_LIMIT } from './exportjob.js';
+import { prepareExport, savePart, importParts, PART_LIMIT, renumberJob } from './exportjob.js';
+import { buildReport, computeSections, estimatePages, REDUCTIONS } from './report.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.2.0';
+export const APP_VERSION = '0.3.0';
 const root = document.getElementById('app');
 
 const S = {
@@ -58,7 +59,7 @@ async function showHome() {
         'Removing it also deletes everything stored in it, including all your jobs and photos.'),
       h('div', { class: 'notice' },
         h('strong', {}, 'Test build. '),
-        'Export a job to Files (Job → Export job) to keep a copy off this iPad. The printable report is not built yet. Test with non-sensitive material only.'),
+        'Export a job to Files (Job → Export job) to keep a copy off this iPad. Printable report: Report button in a job. Test with non-sensitive material only.'),
       ...list,
       h('div', { class: 'storage muted small' },
         est ? `Storage used: ${fmtBytes(est.usage)} of ${fmtBytes(est.quota)} available to this app. ` : '',
@@ -132,6 +133,7 @@ async function openJob(jobId, sheetId) {
       h('div', { class: 'sheet-tabs', id: 'sheet-tabs' }),
       h('button', { class: 'btn', onclick: importPlan }, '+ Plan'),
       h('button', { class: 'btn', onclick: showPinList }, 'Pins'),
+      h('button', { class: 'btn', onclick: reportFlow }, 'Report'),
       h('button', { class: 'btn', onclick: editJobInfo }, 'Job')),
     h('div', { class: 'job-body' }, stage, panel),
     modeBar,
@@ -662,6 +664,100 @@ function showPinList() {
     h('span', { class: 'muted small' }, sheetName(p.sheetId)),
     h('span', { class: 'muted small' }, `${counts[p.id] || 0} file(s)`)))) : h('p', { class: 'muted' }, 'No pins yet.');
   const close = modal(`Pins (${pins.length})`, body, [{ label: 'Done', primary: true, onClick: c => c() }], { wide: true });
+}
+
+/* ======================= Report ======================= */
+
+async function reportFlow() {
+  const job = S.job;
+  if (!S.pins.length) { toast('Place some pins first'); return; }
+  const { changed } = await renumberJob(job);
+  if (changed) S.pins = await byIndex('pins', 'jobId', job.id);
+  const pinsBySheet = new Map();
+  for (const p of S.pins) { if (!pinsBySheet.has(p.sheetId)) pinsBySheet.set(p.sheetId, []); pinsBySheet.get(p.sheetId).push(p); }
+  const mediaByPin = new Map();
+  for (const m of S.media) { if (!mediaByPin.has(m.pinId)) mediaByPin.set(m.pinId, []); mediaByPin.get(m.pinId).push(m); }
+  const sheets = S.sheets.filter(s => (pinsBySheet.get(s.id) || []).length);
+  const reductions = new Map(sheets.map(s => [s.id, s.reduction ?? job.reduction ?? 0.5]));
+  const total = h('strong');
+  const updateTotal = () => { total.textContent = `About ${estimatePages(sheets, pinsBySheet, mediaByPin, reductions)} pages`; };
+
+  const rows = [];
+  for (const sheet of sheets) {
+    const cv = h('canvas', { class: 'grid-preview' });
+    const info = h('div', { class: 'muted small' });
+    let bmp = null;
+    try {
+      const blob = await getFileBlob(sheet.kind === 'pdf' ? sheet.overviewFileId : sheet.sourceFileId);
+      bmp = await bitmapFromBlob(blob);
+    } catch (e) { /* preview optional */ }
+    const draw = () => {
+      const red = reductions.get(sheet.id);
+      const g = computeSections(sheet, pinsBySheet.get(sheet.id), red);
+      info.textContent = `${g.cols} × ${g.rows} grid · ${g.printed.length} section page(s) with pins · ${pinsBySheet.get(sheet.id).length} pins`;
+      const W = 260, sc = W / sheet.width, H = sheet.height * sc;
+      cv.width = W * 2; cv.height = H * 2; cv.style.width = W + 'px'; cv.style.height = H + 'px';
+      const ctx = cv.getContext('2d'); ctx.scale(2, 2);
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+      if (bmp) { ctx.globalAlpha = 0.6; ctx.drawImage(bmp, 0, 0, W, H); ctx.globalAlpha = 1; }
+      for (const c of g.cells) {
+        const on = c.pins.length > 0;
+        ctx.fillStyle = on ? 'rgba(31,111,235,.12)' : 'transparent';
+        ctx.fillRect(c.x * sc, c.y * sc, c.w * sc, c.h * sc);
+        ctx.strokeStyle = on ? '#1f6feb' : '#bbb'; ctx.lineWidth = on ? 1.5 : 0.7;
+        ctx.setLineDash(on ? [] : [3, 3]);
+        ctx.strokeRect(c.x * sc, c.y * sc, c.w * sc, c.h * sc);
+        if (on) { ctx.fillStyle = '#1f6feb'; ctx.font = 'bold 10px sans-serif'; ctx.fillText(c.label, c.x * sc + 3, c.y * sc + 11); }
+      }
+      ctx.setLineDash([]);
+      for (const p of pinsBySheet.get(sheet.id)) { ctx.fillStyle = PIN_STYLE[p.type].color; ctx.beginPath(); ctx.arc(p.x * sc, p.y * sc, 2.5, 0, 7); ctx.fill(); }
+      updateTotal();
+    };
+    const sel = h('select', { onchange: async e => {
+      const v = +e.target.value; reductions.set(sheet.id, v); sheet.reduction = v; await put('sheets', sheet); draw();
+    } }, ...REDUCTIONS.map(r => h('option', { value: r.v, selected: Math.abs(r.v - reductions.get(sheet.id)) < 1e-6 }, r.label)));
+    rows.push(h('div', { class: 'report-sheet' }, cv, h('div', { class: 'grow' },
+      h('strong', {}, sheet.name), h('label', { class: 'field' }, h('span', {}, 'Section scale (of original sheet)'), sel), info)));
+    draw();
+  }
+  updateTotal();
+  modal('Printable report', h('div', {},
+    h('p', { class: 'muted' }, 'Letter size, portrait. Cover, a key plan and grid sections for each sheet, then one page per pin. Blank fields are left out. Larger scale = more pages but more readable plans.'),
+    ...rows, h('p', {}, total)), [
+    { label: 'Cancel', onClick: c => c() },
+    { label: 'Generate PDF', primary: true, onClick: async c => {
+      c();
+      const prog = progress('Building report');
+      try {
+        const r = await buildReport(job, { reductions, appVersion: APP_VERSION }, (t, f) => prog.set(t, f));
+        prog.close();
+        const d = new Date(); const pad = x => String(x).padStart(2, '0');
+        const name = `${(job.name || 'Report').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_')}_Report_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.pdf`;
+        const file = new File([r.bytes], name, { type: 'application/pdf' });
+        showReportReady(file, r.pages);
+      } catch (e) {
+        prog.close(); console.error(e); toast('Report failed: ' + e.message, 7000);
+      }
+      openJobRefresh();
+    } },
+  ], { wide: true });
+}
+
+function showReportReady(file, pages) {
+  let url = URL.createObjectURL(file);
+  modal('Report ready', h('div', {},
+    h('p', {}, `${file.name} · ${pages} pages · ${fmtBytes(file.size)}`),
+    h('p', { class: 'muted' }, 'Save to Files, or share it by email or to OneDrive. Preview opens it in a new view where you can also print.')), [
+    { label: 'Preview', onClick: () => { window.open(url, '_blank'); } },
+    { label: 'Save / Share', primary: true, onClick: async () => {
+      try { await savePart(file); } catch (e) { toast('Could not save: ' + e.message, 6000); }
+    } },
+    { label: 'Done', onClick: c => { c(); setTimeout(() => URL.revokeObjectURL(url), 60_000); } },
+  ]);
+}
+
+function openJobRefresh() {
+  if (S.job) openJob(S.job.id, S.sheet && S.sheet.id);
 }
 
 /* ======================= Export / import ======================= */

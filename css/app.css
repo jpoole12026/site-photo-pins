@@ -129,3 +129,5 @@ input, textarea, select { -webkit-user-select: text; user-select: text; font: in
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .ok { color: #1a7f37; font-weight: 600; }
 .warn-text { color: #9a6700; }
+.report-sheet { display: flex; gap: 14px; align-items: flex-start; padding: 10px 0; border-bottom: 1px solid #eaeef2; flex-wrap: wrap; }
+.grid-preview { border: 1px solid var(--line); border-radius: 4px; flex: none; }
