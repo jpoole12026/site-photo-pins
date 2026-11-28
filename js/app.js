@@ -9,7 +9,7 @@ import { buildHtmlReport } from './htmlreport.js';
 import { generateTestJob } from './testjob.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, migrateIdLabels, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.5.0';
+export const APP_VERSION = '1.0.0';
 const root = document.getElementById('app');
 
 const S = {
@@ -60,8 +60,7 @@ async function showHome() {
         h('strong', {}, "Don't delete the Home Screen icon. "),
         'Removing it also deletes everything stored in it, including all your jobs and photos.'),
       h('div', { class: 'notice' },
-        h('strong', {}, 'Test build. '),
-        'Export a job to Files (Job → Export job) to keep a copy off this iPad. Printable report: Report button in a job. Test with non-sensitive material only.'),
+        'Export each job to Files at the end of a site visit (Job → Export job). Until then, everything exists only on this iPad.'),
       ...list,
       h('div', { class: 'storage muted small' },
         est ? `Storage used: ${fmtBytes(est.usage)} of ${fmtBytes(est.quota)} available to this app. ` : '',

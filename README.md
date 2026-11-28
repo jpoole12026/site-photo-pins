@@ -2,7 +2,7 @@
 
 Offline iPad web app for site photo documentation: import a floor plan PDF, drop photo / 360 / video pins, and attach media and notes to each pin.
 
-**Status: Stage 1 (test build).** Plan import, pins, capture, custom fields and on-device storage. Report and export arrive in Stage 2. Until then, data exists only on the iPad.
+**Status: version 1.0.** Plan import (scanned and CAD PDFs), photo/360/video pins, custom fields, job export/import, printable PDF report and interactive HTML report. Validated on iPad Pro at full job size (150 pins, 600 photos, 20 360s).
 
 ## Data handling
 - All plans, photos and notes are stored **only on the device** (browser storage). Nothing is uploaded anywhere.
