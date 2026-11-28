@@ -11,7 +11,14 @@ export const PIN_STYLE = {
 };
 
 export function pinLabel(pin) {
-  return `${pin.type}-${String(pin.num).padStart(pin.type === 'S' ? 3 : 2, '0')}`;
+  const n = String(pin.num).padStart(pin.type === 'S' ? 3 : 2, '0');
+  return pin.code ? `${pin.type}-${pin.code}-${n}` : `${pin.type}-${n}`;
+}
+
+const TYPE_ORDER = { S: 0, R: 1, V: 2 };
+// Sort pins: type, then person code (pins without a code first), then number.
+export function comparePins(a, b) {
+  return TYPE_ORDER[a.type] - TYPE_ORDER[b.type] || (a.code || '').localeCompare(b.code || '') || a.num - b.num;
 }
 
 export class PlanViewer {

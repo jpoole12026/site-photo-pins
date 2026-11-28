@@ -3,7 +3,7 @@
 import { PDFDocument, StandardFonts, rgb } from '../vendor/pdf-lib/pdf-lib.esm.min.js';
 import { byIndex, getFileBlob } from './db.js';
 import { openPdf, PdfSource, ImageSource, bitmapFromBlob, releaseCanvas } from './plansource.js';
-import { PIN_STYLE, pinLabel } from './viewer.js';
+import { PIN_STYLE, pinLabel, comparePins } from './viewer.js';
 
 // Page geometry (PDF points, 72 per inch). Top-left based helpers convert to PDF's bottom-left.
 const PW = 612, PH = 792, M = 36;
@@ -180,7 +180,7 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
   const sheetById = new Map(sheets.map(s => [s.id, s]));
   const fade = job.fade ?? 1;
   const order = { S: 0, R: 1, V: 2 };
-  const pinsSorted = [...allPins].sort((a, b) => order[a.type] - order[b.type] || a.num - b.num);
+  const pinsSorted = [...allPins].sort(comparePins);
 
   const doc = await PDFDocument.create();
   doc.setTitle(`${job.reportTitle || 'Site Photo Documentation'} — ${job.name}`);
@@ -291,7 +291,7 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
       T(kp, 'Sections', M, iy, 11, bold); iy += 16;
       for (const c of grid.printed) {
         if (iy > PH - 60) break;
-        const ids = c.pins.slice().sort((a, b) => order[a.type] - order[b.type] || a.num - b.num).map(pinLabel).join(', ');
+        const ids = c.pins.slice().sort(comparePins).map(pinLabel).join(', ');
         T(kp, c.label, M, iy, 9.5, bold);
         const lines = wrap(ids, 9, CW - 40);
         for (const l of lines) { T(kp, l, M + 40, iy, 9); iy += 12; }

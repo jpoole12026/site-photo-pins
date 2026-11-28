@@ -1,7 +1,7 @@
 // Job export (ZIP parts saved to Files) and import (restore as a job on this or another iPad).
 import { all, put, get, byIndex, uid } from './db.js';
 import { crc32Blob, crc32Bytes, buildZip, readZip } from './zip.js';
-import { pinLabel } from './viewer.js';
+import { pinLabel, comparePins } from './viewer.js';
 
 export const PART_LIMIT = (() => {
   try { const v = +localStorage.getItem('spp:partLimit'); if (v > 0) return v; } catch (e) { /* ignore */ }
@@ -13,12 +13,18 @@ const FORMAT = 'site-photo-pins-export';
 export async function renumberJob(job) {
   const pins = await byIndex('pins', 'jobId', job.id);
   let changed = 0;
-  for (const t of ['S', 'R', 'V']) {
-    const list = pins.filter(p => p.type === t).sort((a, b) => a.num - b.num || a.created - b.created);
+  // Each type + person code is its own sequence (S-JP-001…, S-KM-001…).
+  const groups = new Map();
+  for (const p of pins) {
+    const k = p.type + '|' + (p.code || '');
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(p);
+  }
+  for (const list of groups.values()) {
+    list.sort((a, b) => a.num - b.num || a.created - b.created);
     for (const [i, p] of list.entries()) {
       if (p.num !== i + 1) { p.num = i + 1; await put('pins', p); changed++; }
     }
-    job.counters[t] = list.length;
   }
   await put('jobs', job);
   return { changed, pins };
@@ -66,11 +72,8 @@ export async function prepareExport(job, appVersion, onProgress = () => {}) {
     add(s.sourceFileId, `plans/${safe(s.name)}.${s.kind === 'pdf' ? 'pdf' : 'jpg'}`, 'plan', 0);
     if (s.overviewFileId) add(s.overviewFileId, `plans/overview_${safe(s.name)}.jpg`, 'overview', 0);
   }
-  const typeOrder = { S: 0, R: 1, V: 2 };
-  const sortedMedia = [...media].sort((a, b) => {
-    const pa = pinById.get(a.pinId), pb = pinById.get(b.pinId);
-    return typeOrder[pa.type] - typeOrder[pb.type] || pa.num - pb.num || a.order - b.order;
-  });
+  const sortedMedia = [...media].sort((a, b) =>
+    comparePins(pinById.get(a.pinId), pinById.get(b.pinId)) || a.order - b.order);
   const indexInPin = new Map();
   for (const m of sortedMedia) {
     const pin = pinById.get(m.pinId);

@@ -1,13 +1,13 @@
 import { openDB, put, get, all, byIndex, uid, putFile, getFileBlob, deleteJob, deletePin, deleteMedia, deleteSheet, requestPersistence, storageEstimate } from './db.js';
 import { h, modal, toast, progress, pickFiles, fmtDate } from './ui.js';
 import { openPdf, closePdf, renderPdfPageImage, normalizeImage, PdfSource, ImageSource, bitmapFromBlob } from './plansource.js';
-import { PlanViewer, PIN_STYLE, pinLabel } from './viewer.js';
+import { PlanViewer, PIN_STYLE, pinLabel, comparePins } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
 import { prepareExport, savePart, importParts, PART_LIMIT, renumberJob } from './exportjob.js';
 import { buildReport, computeSections, estimatePages, REDUCTIONS } from './report.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.3.1';
+export const APP_VERSION = '0.3.2';
 const root = document.getElementById('app');
 
 const S = {
@@ -65,6 +65,8 @@ async function showHome() {
         est ? `Storage used: ${fmtBytes(est.usage)} of ${fmtBytes(est.quota)} available to this app. ` : '',
         persisted ? 'Storage is marked persistent.' : 'Storage not marked persistent by the browser.',
         ' ', standalone ? 'Running as Home Screen app.' : 'Running in a browser tab: install to Home Screen.',
+        h('br'), 'Pin ID initials on this iPad: ', h('strong', {}, getDeviceCode() || 'not set'), ' ',
+        h('button', { class: 'btn sm', onclick: () => { askDeviceCode(false); showHome(); } }, getDeviceCode() ? 'Change' : 'Set'),
         h('br'), `Version ${APP_VERSION} `,
         h('button', { class: 'btn sm', onclick: checkForUpdate }, 'Check for update'))));
 }
@@ -236,12 +238,31 @@ function updateMode() {
   } else bar.classList.remove('show');
 }
 
+function getDeviceCode() {
+  try { return localStorage.getItem('spp:deviceCode') || ''; } catch (e) { return ''; }
+}
+
+function askDeviceCode(required) {
+  const cur = getDeviceCode();
+  const v = prompt((required ? 'Before placing pins, enter your initials (1–4 letters or numbers).\n\n' : '') +
+    'Your initials go into every new pin ID on this iPad, for example S-JP-001, so pins from different people never share an ID.', cur);
+  if (v == null) return cur || null;
+  const code = v.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+  if (!code) { toast('Initials must be letters or numbers'); return cur || null; }
+  try { localStorage.setItem('spp:deviceCode', code); } catch (e) { /* ignore */ }
+  put('settings', { key: 'deviceCode', value: code });
+  return code;
+}
+
 async function createPin(type, pt) {
   const job = S.job;
-  job.counters[type] = (job.counters[type] || 0) + 1;
+  let code = getDeviceCode();
+  if (!code) code = askDeviceCode(true);
+  if (!code) { toast('Pin not placed: initials are needed'); setMode(null); return; }
+  const num = Math.max(0, ...S.pins.filter(p => p.type === type && (p.code || '') === code).map(p => p.num)) + 1;
   const fields = {};
   for (const f of job.fields) if (f.sticky && job.sticky[f.key] != null && job.sticky[f.key] !== '') fields[f.key] = job.sticky[f.key];
-  const pin = { id: uid('p_'), jobId: job.id, sheetId: S.sheet.id, type, num: job.counters[type],
+  const pin = { id: uid('p_'), jobId: job.id, sheetId: S.sheet.id, type, code, num,
     x: pt.x, y: pt.y, dir: null, fields, notes: '', created: Date.now(), updated: Date.now() };
   await put('pins', pin);
   await touchJob();
@@ -650,7 +671,7 @@ function showPinList() {
   const counts = mediaCounts();
   const sheetName = id => S.sheets.find(s => s.id === id)?.name || '?';
   const order = { S: 0, R: 1, V: 2 };
-  const pins = [...S.pins].sort((a, b) => order[a.type] - order[b.type] || a.num - b.num);
+  const pins = [...S.pins].sort(comparePins);
   const summary = p => S.job.fields.map(f => p.fields[f.key]).filter(v => v !== undefined && v !== '' && v !== false)
     .map(v => (v === true ? '✓' : v)).join(' · ');
   const body = pins.length ? h('div', { class: 'pin-list' }, ...pins.map(p => h('button', { class: 'pin-row', onclick: async () => {
@@ -851,6 +872,10 @@ async function boot() {
     await ensureTemplates();
     await migrateFields();
     await migrateRoomSticky();
+    if (!getDeviceCode()) {
+      const saved = await get('settings', 'deviceCode');
+      if (saved && saved.value) try { localStorage.setItem('spp:deviceCode', saved.value); } catch (e) { /* ignore */ }
+    }
   } catch (e) {
     root.replaceChildren(h('div', { class: 'empty' }, 'Storage is unavailable in this browser mode (private browsing?). ' + e.message));
     return;
