@@ -1,5 +1,5 @@
 // Job export (ZIP parts saved to Files) and import (restore as a job on this or another iPad).
-import { all, put, get, byIndex, uid } from './db.js';
+import { all, put, get, byIndex, uid, deleteJob } from './db.js';
 import { crc32Blob, crc32Bytes, buildZip, readZip } from './zip.js';
 import { pinLabel, comparePins } from './viewer.js';
 
@@ -159,6 +159,22 @@ export async function savePart(file) {
   return 'downloaded';
 }
 
+const CHUNK = 8 * 1024 * 1024;
+async function materialize(blob, type) {
+  const chunks = [];
+  for (let o = 0; o < blob.size; o += CHUNK) chunks.push(await blob.slice(o, Math.min(blob.size, o + CHUNK)).arrayBuffer());
+  return new Blob(chunks, { type });
+}
+
+async function verifyStored(id, size, path) {
+  const rec = await get('files', id);
+  if (!rec || !rec.blob || rec.blob.size !== size) throw new Error(`Could not store ${path}`);
+  try {
+    await rec.blob.slice(0, 16).arrayBuffer();
+    if (size > 16) await rec.blob.slice(size - 16, size).arrayBuffer();
+  } catch (e) { throw new Error(`Stored copy of ${path} is unreadable`); }
+}
+
 // Import one or more export parts as a job. Returns { jobId, problems }.
 export async function importParts(zipFiles, onProgress = () => {}) {
   onProgress('Reading parts…', 0);
@@ -201,13 +217,19 @@ export async function importParts(zipFiles, onProgress = () => {}) {
   const mapId = old => { if (!old) return old; if (!idMap.has(old)) idMap.set(old, uid('x_')); return idMap.get(old); };
   for (const f of manifest.files) idMap.set(f.id, uid('f_'));
 
+  try {
   let k = 0;
   for (const f of manifest.files) {
     onProgress(`Saving ${++k} of ${manifest.files.length}…`, k / manifest.files.length);
     const e = contents.get(f.path);
-    const type = f.path.endsWith('.pdf') ? 'application/pdf' : (f.kind === 'video' ? '' : 'image/jpeg');
-    const blob = e.blob.slice(0, e.blob.size, manifest.media.find(m => m.fileId === f.id)?.mime || type);
-    await put('files', { id: idMap.get(f.id), jobId: newJobId, blob, type: blob.type, size: blob.size, kind: f.kind });
+    const type = manifest.media.find(m => m.fileId === f.id)?.mime ||
+      (f.path.endsWith('.pdf') ? 'application/pdf' : f.kind === 'video' ? 'video/quicktime' : 'image/jpeg');
+    // Copy the bytes out of the picked ZIP. On iPad, storing a slice of a picked file can save
+    // only a reference to a temporary copy that iPadOS deletes later, leaving unreadable data.
+    const blob = await materialize(e.blob, type);
+    const id = idMap.get(f.id);
+    await put('files', { id, jobId: newJobId, blob, type, size: blob.size, kind: f.kind });
+    await verifyStored(id, f.size, f.path);
   }
   for (const s of manifest.sheets) {
     await put('sheets', { ...s, id: mapId(s.id), jobId: newJobId, sourceFileId: idMap.get(s.sourceFileId) || null,
@@ -221,6 +243,10 @@ export async function importParts(zipFiles, onProgress = () => {}) {
   }
   const name = jobs.some(j => j.name === manifest.job.name) ? `${manifest.job.name} (imported)` : manifest.job.name;
   await put('jobs', { ...manifest.job, id: newJobId, name, importedAt: Date.now(), exportedAt: null, updated: Date.now() });
+  } catch (e) {
+    await deleteJob(newJobId).catch(() => {}); // remove anything half-written
+    throw e;
+  }
   onProgress('Done', 1);
   return { jobId: newJobId, name, files: manifest.files.length };
 }

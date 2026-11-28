@@ -8,7 +8,7 @@ import { buildReport, computeSections, estimatePages, REDUCTIONS } from './repor
 import { buildHtmlReport } from './htmlreport.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, migrateIdLabels, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.4.0';
+export const APP_VERSION = '0.4.1';
 const root = document.getElementById('app');
 
 const S = {
