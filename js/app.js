@@ -5,7 +5,7 @@ import { PlanViewer, PIN_STYLE, pinLabel } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
 import { ensureTemplates, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.1.0-stage1';
+export const APP_VERSION = '0.1.1-stage1';
 const root = document.getElementById('app');
 
 const S = {
@@ -22,7 +22,9 @@ async function showHome() {
   const allMedia = await all('media');
   const allPins = await all('pins');
   const est = await storageEstimate();
-  const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => false) : false;
+  let persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => false) : false;
+  if (!persisted) persisted = await requestPersistence();
+  const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 
   const list = jobs.length ? jobs.map(j => {
     const pins = allPins.filter(p => p.jobId === j.id);
@@ -52,7 +54,8 @@ async function showHome() {
       ...list,
       h('div', { class: 'storage muted small' },
         est ? `Storage used: ${fmtBytes(est.usage)} of ${fmtBytes(est.quota)} available to this app. ` : '',
-        persisted ? 'Storage is marked persistent.' : 'Storage not yet marked persistent (install to Home Screen).',
+        persisted ? 'Storage is marked persistent.' : 'Storage not marked persistent by the browser.',
+        ' ', standalone ? 'Running as Home Screen app.' : 'Running in a browser tab: install to Home Screen.',
         h('br'), `Version ${APP_VERSION}`)));
 }
 
