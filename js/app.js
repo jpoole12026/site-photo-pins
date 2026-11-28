@@ -5,7 +5,7 @@ import { PlanViewer, PIN_STYLE, pinLabel } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.1.3-stage1';
+export const APP_VERSION = '0.1.4-stage1';
 const root = document.getElementById('app');
 
 const S = {
@@ -668,7 +668,19 @@ async function boot() {
     return;
   }
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-    navigator.serviceWorker.register('./sw.js').catch(e => console.warn('SW registration failed', e));
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloading) return;
+      // A new version just took over. Reload now unless the user is mid-task.
+      const busy = document.querySelector('.modal-back') || document.querySelector('.pin-panel.open');
+      if (busy) { toast('App updated. Close and reopen to finish updating.', 6000); return; }
+      reloading = true;
+      location.reload();
+    });
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+      .then(reg => reg.update().catch(() => {}))
+      .catch(e => console.warn('SW registration failed', e));
   }
   let last = null;
   try { last = localStorage.getItem('spp:lastJob'); } catch (e) { /* ignore */ }
