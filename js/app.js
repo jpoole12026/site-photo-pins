@@ -5,9 +5,9 @@ import { PlanViewer, PIN_STYLE, pinLabel, comparePins } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
 import { prepareExport, savePart, importParts, PART_LIMIT, renumberJob } from './exportjob.js';
 import { buildReport, computeSections, estimatePages, REDUCTIONS } from './report.js';
-import { ensureTemplates, migrateFields, migrateRoomSticky, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
+import { ensureTemplates, migrateFields, migrateRoomSticky, migrateIdLabels, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.3.2';
+export const APP_VERSION = '0.3.3';
 const root = document.getElementById('app');
 
 const S = {
@@ -872,6 +872,7 @@ async function boot() {
     await ensureTemplates();
     await migrateFields();
     await migrateRoomSticky();
+    await migrateIdLabels();
     if (!getDeviceCode()) {
       const saved = await get('settings', 'deviceCode');
       if (saved && saved.value) try { localStorage.setItem('spp:deviceCode', saved.value); } catch (e) { /* ignore */ }

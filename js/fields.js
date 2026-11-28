@@ -9,8 +9,8 @@ export const STARTER_TEMPLATE = {
   name: 'General Site Assessment',
   fields: [
     { key: 'floor', label: 'Floor', type: 'select', options: ['Basement', '1st', '2nd', '3rd', 'Roof'], sticky: true },
-    { key: 'room', label: 'Room Number', type: 'text', sticky: false },
-    { key: 'door', label: 'Door Number', type: 'text', sticky: false },
+    { key: 'room', label: 'Room ID', type: 'text', sticky: false },
+    { key: 'door', label: 'Door ID', type: 'text', sticky: false },
     { key: 'category', label: 'Category', type: 'select', options: ['TR', 'ER', 'Pathway', 'Deficiency', 'General',
       'ePACS Headend', 'ePACS Node', 'ePACS Door', 'VSS Headend', 'VSS Node', 'VSS Camera'], sticky: false },
     { key: 'condition', label: 'Condition', type: 'select', options: ['Good', 'Fair', 'Poor'], sticky: false },
@@ -50,6 +50,16 @@ export async function migrateFields() {
     }
   }
   await put('settings', { key: 'migr_fields_0_1_2', at: Date.now() });
+}
+
+// One-time update (v0.3.3): rename Room Number -> Room ID, Door Number -> Door ID. Values are kept.
+export async function migrateIdLabels() {
+  if (await get('settings', 'migr_idlabels_0_3_3')) return;
+  const ren = { 'Room Number': 'Room ID', 'Door Number': 'Door ID' };
+  const fix = fields => fields.forEach(f => { if (ren[f.label]) f.label = ren[f.label]; });
+  for (const t of await all('templates')) { fix(t.fields); await put('templates', t); }
+  for (const j of await all('jobs')) { fix(j.fields); await put('jobs', j); }
+  await put('settings', { key: 'migr_idlabels_0_3_3', at: Date.now() });
 }
 
 // One-time update (v0.1.3): Room Number no longer carries forward.
