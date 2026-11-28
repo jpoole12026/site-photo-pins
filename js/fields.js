@@ -9,7 +9,7 @@ export const STARTER_TEMPLATE = {
   name: 'General Site Assessment',
   fields: [
     { key: 'floor', label: 'Floor', type: 'select', options: ['Basement', '1st', '2nd', '3rd', 'Roof'], sticky: true },
-    { key: 'room', label: 'Room Number', type: 'text', sticky: true },
+    { key: 'room', label: 'Room Number', type: 'text', sticky: false },
     { key: 'door', label: 'Door Number', type: 'text', sticky: false },
     { key: 'category', label: 'Category', type: 'select', options: ['TR', 'ER', 'Pathway', 'Deficiency', 'General',
       'ePACS Headend', 'ePACS Node', 'ePACS Door', 'VSS Headend', 'VSS Node', 'VSS Camera'], sticky: false },
@@ -50,6 +50,19 @@ export async function migrateFields() {
     }
   }
   await put('settings', { key: 'migr_fields_0_1_2', at: Date.now() });
+}
+
+// One-time update (v0.1.3): Room Number no longer carries forward.
+export async function migrateRoomSticky() {
+  if (await get('settings', 'migr_room_0_1_3')) return;
+  const unstick = fields => fields.forEach(f => { if (f.key === 'room') f.sticky = false; });
+  for (const t of await all('templates')) { unstick(t.fields); await put('templates', t); }
+  for (const j of await all('jobs')) {
+    unstick(j.fields);
+    if (j.sticky) delete j.sticky.room;
+    await put('jobs', j);
+  }
+  await put('settings', { key: 'migr_room_0_1_3', at: Date.now() });
 }
 
 export function cloneFields(fields) {

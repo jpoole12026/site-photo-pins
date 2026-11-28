@@ -3,9 +3,9 @@ import { h, modal, toast, progress, pickFiles, fmtDate } from './ui.js';
 import { openPdf, closePdf, renderPdfPageImage, normalizeImage, PdfSource, ImageSource, bitmapFromBlob } from './plansource.js';
 import { PlanViewer, PIN_STYLE, pinLabel } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
-import { ensureTemplates, migrateFields, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
+import { ensureTemplates, migrateFields, migrateRoomSticky, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.1.2-stage1';
+export const APP_VERSION = '0.1.3-stage1';
 const root = document.getElementById('app');
 
 const S = {
@@ -662,6 +662,7 @@ async function boot() {
     await openDB();
     await ensureTemplates();
     await migrateFields();
+    await migrateRoomSticky();
   } catch (e) {
     root.replaceChildren(h('div', { class: 'empty' }, 'Storage is unavailable in this browser mode (private browsing?). ' + e.message));
     return;
