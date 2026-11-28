@@ -7,7 +7,7 @@ import { prepareExport, savePart, importParts, PART_LIMIT, renumberJob } from '.
 import { buildReport, computeSections, estimatePages, REDUCTIONS } from './report.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, migrateIdLabels, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.3.4';
+export const APP_VERSION = '0.3.5';
 const root = document.getElementById('app');
 
 const S = {
@@ -754,7 +754,9 @@ async function reportFlow() {
         const r = await buildReport(job, { reductions, appVersion: APP_VERSION }, (t, f) => prog.set(t, f));
         prog.close();
         const d = new Date(); const pad = x => String(x).padStart(2, '0');
-        const name = `${(job.name || 'Report').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_')}_Report_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.pdf`;
+        const clean = t => (t || '').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_');
+        const base = [clean(job.projectNo), clean(job.name)].filter(Boolean).join('_') || 'Site_Photo';
+        const name = `${base}_Report_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.pdf`;
         const file = new File([r.bytes], name, { type: 'application/pdf' });
         showReportReady(file, r.pages);
       } catch (e) {

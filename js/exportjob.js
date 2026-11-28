@@ -124,7 +124,7 @@ export async function prepareExport(job, appVersion, onProgress = () => {}) {
     'manifest.json lists every file with its part number and CRC32 checksum.',
   ].join('\r\n'));
 
-  const base = `${safe(job.name)}_${stamp()}`;
+  const base = `${[job.projectNo ? safe(job.projectNo) : '', safe(job.name)].filter(Boolean).join('_')}_${stamp()}`;
   const files = parts.map((list, i) => {
     const zipEntries = [
       { name: 'manifest.json', blob: new Blob([manifestBytes]), crc: crc32Bytes(manifestBytes) },
