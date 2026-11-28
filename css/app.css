@@ -27,6 +27,7 @@ input, textarea, select { -webkit-user-select: text; user-select: text; font: in
 
 .home { padding: 16px; overflow: auto; max-width: 900px; width: 100%; margin: 0 auto; }
 .notice { background: #fff8c5; border: 1px solid #d4a72c66; border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; font-size: 14px; }
+.notice.warn { background: #ffebe9; border-color: #cf222e88; color: #82071e; }
 .job-card { display: flex; align-items: center; border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 10px; cursor: pointer; background: #fff; }
 .job-card:active { background: var(--bg); }
 .job-name { font-weight: 600; font-size: 17px; }

@@ -5,7 +5,7 @@ import { PlanViewer, PIN_STYLE, pinLabel } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.1.4-stage1';
+export const APP_VERSION = '0.1.5-stage1';
 const root = document.getElementById('app');
 
 const S = {
@@ -48,6 +48,9 @@ async function showHome() {
       h('button', { class: 'btn', onclick: () => manageTemplates() }, 'Field templates'),
       h('button', { class: 'btn primary', onclick: newJob }, '+ New job')),
     h('main', { class: 'home' },
+      h('div', { class: 'notice warn' },
+        h('strong', {}, "Don't delete the Home Screen icon. "),
+        'Removing it also deletes everything stored in it, including all your jobs and photos.'),
       h('div', { class: 'notice' },
         h('strong', {}, 'Stage 1 test build. '),
         'Report and export are not built yet, so anything captured here exists only on this iPad. Test with non-sensitive material only.'),
