@@ -1,0 +1,9 @@
+# Never commit job material: plans, photos, exports
+*.pdf
+*.jpg
+*.jpeg
+*.heic
+*.mov
+*.mp4
+*.zip
+test/

@@ -1,0 +1,666 @@
+import { openDB, put, get, all, byIndex, uid, putFile, getFileBlob, deleteJob, deletePin, deleteMedia, deleteSheet, requestPersistence, storageEstimate } from './db.js';
+import { h, modal, toast, progress, pickFiles, fmtDate } from './ui.js';
+import { openPdf, closePdf, renderPdfPageImage, normalizeImage, PdfSource, ImageSource, bitmapFromBlob } from './plansource.js';
+import { PlanViewer, PIN_STYLE, pinLabel } from './viewer.js';
+import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
+import { ensureTemplates, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
+
+export const APP_VERSION = '0.1.0-stage1';
+const root = document.getElementById('app');
+
+const S = {
+  job: null, sheets: [], sheet: null, pins: [], media: [],
+  viewer: null, source: null, mode: null, pin: null, urls: [],
+};
+
+/* ======================= Home ======================= */
+
+async function showHome() {
+  leaveJob();
+  try { localStorage.removeItem('spp:lastJob'); } catch (e) { /* ignore */ }
+  const jobs = (await all('jobs')).sort((a, b) => b.updated - a.updated);
+  const allMedia = await all('media');
+  const allPins = await all('pins');
+  const est = await storageEstimate();
+  const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => false) : false;
+
+  const list = jobs.length ? jobs.map(j => {
+    const pins = allPins.filter(p => p.jobId === j.id);
+    const media = allMedia.filter(m => m.jobId === j.id);
+    const bytes = media.reduce((s, m) => s + (m.size || 0), 0);
+    const count = t => pins.filter(p => p.type === t).length;
+    return h('div', { class: 'job-card', onclick: () => openJob(j.id) },
+      h('div', { class: 'grow' },
+        h('div', { class: 'job-name' }, j.name),
+        h('div', { class: 'muted' }, [j.site, j.projectNo].filter(Boolean).join(' · ') || '—'),
+        h('div', { class: 'muted small' },
+          `${count('S')} photo pins · ${count('R')} 360 · ${count('V')} video · ${media.length} files · ${fmtBytes(bytes)}`),
+        h('div', { class: 'muted small' }, 'Updated ' + fmtDate(j.updated))),
+      h('span', { class: 'chev' }, '›'));
+  }) : [h('div', { class: 'empty' }, 'No jobs yet. Create one to import a floor plan.')];
+
+  root.replaceChildren(
+    h('header', { class: 'topbar' },
+      h('h1', {}, 'Site Photo Pins'),
+      h('div', { class: 'spacer' }),
+      h('button', { class: 'btn', onclick: () => manageTemplates() }, 'Field templates'),
+      h('button', { class: 'btn primary', onclick: newJob }, '+ New job')),
+    h('main', { class: 'home' },
+      h('div', { class: 'notice' },
+        h('strong', {}, 'Stage 1 test build. '),
+        'Report and export are not built yet, so anything captured here exists only on this iPad. Test with non-sensitive material only.'),
+      ...list,
+      h('div', { class: 'storage muted small' },
+        est ? `Storage used: ${fmtBytes(est.usage)} of ${fmtBytes(est.quota)} available to this app. ` : '',
+        persisted ? 'Storage is marked persistent.' : 'Storage not yet marked persistent (install to Home Screen).',
+        h('br'), `Version ${APP_VERSION}`)));
+}
+
+async function newJob() {
+  const tpls = await ensureTemplates();
+  const v = { name: '', site: '', address: '', projectNo: '', preparedBy: '', surveyDates: new Date().toLocaleDateString(), tpl: tpls[0].id };
+  const inp = (k, label, ph) => h('label', { class: 'field' }, h('span', {}, label),
+    h('input', { type: 'text', value: v[k], placeholder: ph || '', oninput: e => { v[k] = e.target.value; } }));
+  const body = h('div', {},
+    inp('name', 'Job name *', 'e.g. Building 100 condition assessment'),
+    inp('site', 'Site name'), inp('address', 'Site address'), inp('projectNo', 'Project / job number'),
+    inp('preparedBy', 'Prepared by'), inp('surveyDates', 'Survey date(s)'),
+    h('label', { class: 'field' }, h('span', {}, 'Pin field template'),
+      h('select', { onchange: e => { v.tpl = e.target.value; } }, ...tpls.map(t => h('option', { value: t.id }, t.name)))));
+  modal('New job', body, [
+    { label: 'Cancel', onClick: c => c() },
+    { label: 'Create', primary: true, onClick: async close => {
+      if (!v.name.trim()) { toast('Job name is required'); return; }
+      const tpl = tpls.find(t => t.id === v.tpl) || tpls[0];
+      const job = {
+        id: uid('j_'), name: v.name.trim(), site: v.site.trim(), address: v.address.trim(), projectNo: v.projectNo.trim(),
+        preparedBy: v.preparedBy.trim(), surveyDates: v.surveyDates.trim(), reportTitle: 'Site Photo Documentation',
+        fields: cloneFields(tpl.fields), templateName: tpl.name, sticky: {}, counters: { S: 0, R: 0, V: 0 },
+        fade: 1, reduction: 0.5, created: Date.now(), updated: Date.now(),
+      };
+      await put('jobs', job);
+      requestPersistence();
+      close();
+      openJob(job.id);
+    } },
+  ]);
+}
+
+/* ======================= Job ======================= */
+
+function leaveJob() {
+  closePin();
+  if (S.viewer) { S.viewer.destroy(); S.viewer = null; }
+  if (S.source) { S.source.destroy(); S.source = null; }
+  for (const s of S.sheets) if (s.kind === 'pdf') closePdf(s.sourceFileId);
+  S.job = null; S.sheets = []; S.sheet = null; S.pins = []; S.media = []; S.mode = null;
+}
+
+async function touchJob() {
+  S.job.updated = Date.now();
+  await put('jobs', S.job);
+}
+
+async function openJob(jobId, sheetId) {
+  leaveJob();
+  const job = await get('jobs', jobId);
+  if (!job) return showHome();
+  S.job = job;
+  try { localStorage.setItem('spp:lastJob', jobId); } catch (e) { /* ignore */ }
+  S.sheets = (await byIndex('sheets', 'jobId', jobId)).sort((a, b) => a.order - b.order);
+  S.pins = await byIndex('pins', 'jobId', jobId);
+  S.media = await byIndex('media', 'jobId', jobId);
+
+  const stage = h('div', { class: 'stage' });
+  const panel = h('aside', { class: 'pin-panel', id: 'pin-panel' });
+  const modeBar = h('div', { class: 'mode-bar', id: 'mode-bar' });
+  root.replaceChildren(
+    h('header', { class: 'topbar' },
+      h('button', { class: 'btn', onclick: showHome }, '‹ Jobs'),
+      h('h1', { class: 'job-title', onclick: editJobInfo }, job.name),
+      h('div', { class: 'sheet-tabs', id: 'sheet-tabs' }),
+      h('button', { class: 'btn', onclick: importPlan }, '+ Plan'),
+      h('button', { class: 'btn', onclick: showPinList }, 'Pins'),
+      h('button', { class: 'btn', onclick: editJobInfo }, 'Job')),
+    h('div', { class: 'job-body' }, stage, panel),
+    modeBar,
+    h('div', { class: 'toolbar', id: 'toolbar' },
+      ...['S', 'R', 'V'].map(t => h('button', { class: 'tool tool-' + t, 'data-type': t, onclick: () => setMode(S.mode === t ? null : t) },
+        h('span', { class: 'swatch', style: { background: PIN_STYLE[t].color } }), '+ ' + PIN_STYLE[t].label + ' pin')),
+      h('div', { class: 'tool-sep' }),
+      h('button', { class: 'tool', onclick: () => S.viewer && S.viewer.fit() }, 'Fit'),
+      h('label', { class: 'fade' }, 'Plan',
+        h('input', { type: 'range', min: 0.2, max: 1, step: 0.05, value: job.fade ?? 1, oninput: e => {
+          S.job.fade = +e.target.value; S.viewer && S.viewer.setFade(S.job.fade);
+        }, onchange: () => touchJob() }))));
+
+  S.viewer = new PlanViewer(stage, {
+    onTap: (pt, inside) => {
+      if (S.mode && inside) createPin(S.mode, pt);
+      else if (S.mode && !inside) toast('Tap inside the plan to place the pin');
+      else closePin();
+    },
+    onPinTap: pin => openPin(pin),
+    onPinMoved: async pin => { pin.updated = Date.now(); await put('pins', pin); touchJob(); },
+  });
+  S.viewer.setFade(job.fade ?? 1);
+  renderTabs();
+  updateMode();
+  const target = S.sheets.find(s => s.id === sheetId) || S.sheets[0];
+  if (target) await showSheet(target);
+  else stage.append(h('div', { class: 'empty-stage' }, h('p', {}, 'No floor plan yet.'),
+    h('button', { class: 'btn primary', onclick: importPlan }, 'Import a plan (PDF or image)')));
+}
+
+function renderTabs() {
+  const el = document.getElementById('sheet-tabs');
+  if (!el) return;
+  el.replaceChildren(...S.sheets.map(s => h('button', {
+    class: 'tab' + (S.sheet && s.id === S.sheet.id ? ' active' : ''),
+    onclick: () => (S.sheet && s.id === S.sheet.id) ? sheetMenu(s) : showSheet(s),
+  }, s.name, S.sheet && s.id === S.sheet.id ? ' ▾' : '')));
+}
+
+async function showSheet(sheet) {
+  closePin();
+  const stage = document.querySelector('.stage');
+  stage.querySelector('.empty-stage')?.remove();
+  const loading = h('div', { class: 'loading' }, 'Loading plan…');
+  stage.append(loading);
+  try {
+    let src;
+    if (sheet.kind === 'pdf') {
+      const [doc, ov] = await Promise.all([
+        openPdf(await getFileBlob(sheet.sourceFileId), sheet.sourceFileId),
+        getFileBlob(sheet.overviewFileId).then(bitmapFromBlob),
+      ]);
+      src = new PdfSource(sheet.width, sheet.height, ov, doc, sheet.pageIndex);
+    } else {
+      const bmp = await bitmapFromBlob(await getFileBlob(sheet.sourceFileId));
+      src = new ImageSource(sheet.width, sheet.height, bmp);
+    }
+    if (S.source) S.source.destroy();
+    S.source = src;
+    S.sheet = sheet;
+    S.viewer.setSource(src);
+    refreshPins();
+    renderTabs();
+  } catch (e) {
+    console.error(e);
+    toast('Could not load this plan: ' + e.message, 5000);
+  } finally {
+    loading.remove();
+  }
+}
+
+function mediaCounts() {
+  const c = {};
+  for (const m of S.media) c[m.pinId] = (c[m.pinId] || 0) + 1;
+  return c;
+}
+
+function refreshPins() {
+  if (!S.viewer || !S.sheet) return;
+  S.viewer.setPins(S.pins.filter(p => p.sheetId === S.sheet.id), mediaCounts());
+  S.viewer.setSelected(S.pin ? S.pin.id : null);
+}
+
+function setMode(t) {
+  if (t && !S.sheet) { toast('Import a plan first'); return; }
+  S.mode = t;
+  updateMode();
+}
+
+function updateMode() {
+  document.querySelectorAll('.tool[data-type]').forEach(b => b.classList.toggle('active', b.dataset.type === S.mode));
+  const bar = document.getElementById('mode-bar');
+  if (!bar) return;
+  if (S.mode) {
+    bar.replaceChildren(h('span', {}, `Tap the plan to place a ${PIN_STYLE[S.mode].label} pin`),
+      h('button', { class: 'btn sm', onclick: () => setMode(null) }, 'Cancel'));
+    bar.classList.add('show');
+  } else bar.classList.remove('show');
+}
+
+async function createPin(type, pt) {
+  const job = S.job;
+  job.counters[type] = (job.counters[type] || 0) + 1;
+  const fields = {};
+  for (const f of job.fields) if (f.sticky && job.sticky[f.key] != null && job.sticky[f.key] !== '') fields[f.key] = job.sticky[f.key];
+  const pin = { id: uid('p_'), jobId: job.id, sheetId: S.sheet.id, type, num: job.counters[type],
+    x: pt.x, y: pt.y, dir: null, fields, notes: '', created: Date.now(), updated: Date.now() };
+  await put('pins', pin);
+  await touchJob();
+  S.pins.push(pin);
+  setMode(null);
+  openPin(pin);
+}
+
+/* ======================= Pin panel ======================= */
+
+function revokeUrls() { for (const u of S.urls) URL.revokeObjectURL(u); S.urls = []; }
+
+function closePin() {
+  S.pin = null;
+  revokeUrls();
+  const p = document.getElementById('pin-panel');
+  if (p) { p.classList.remove('open'); p.replaceChildren(); }
+  if (S.viewer) S.viewer.setSelected(null);
+}
+
+async function openPin(pin) {
+  if (S.sheet && pin.sheetId !== S.sheet.id) {
+    const sh = S.sheets.find(s => s.id === pin.sheetId);
+    if (sh) await showSheet(sh);
+  }
+  S.pin = pin;
+  S.viewer.setSelected(pin.id);
+  renderPin();
+  document.getElementById('pin-panel').classList.add('open');
+}
+
+let notesTimer = null;
+async function savePin(pin) {
+  pin.updated = Date.now();
+  await put('pins', pin);
+  touchJob();
+}
+
+function pinMedia(pin) {
+  return S.media.filter(m => m.pinId === pin.id).sort((a, b) => a.order - b.order);
+}
+
+async function renderPin() {
+  const pin = S.pin;
+  if (!pin) return;
+  revokeUrls();
+  const panel = document.getElementById('pin-panel');
+  const st = PIN_STYLE[pin.type];
+  const media = pinMedia(pin);
+
+  const fieldEls = fieldInputs(S.job.fields, pin.fields, async (f, val) => {
+    pin.fields[f.key] = val;
+    if (f.sticky) { S.job.sticky[f.key] = val; }
+    await savePin(pin);
+  });
+
+  const notes = h('textarea', { rows: 4, placeholder: 'Notes (tap the keyboard mic to dictate)',
+    oninput: e => { pin.notes = e.target.value; clearTimeout(notesTimer); notesTimer = setTimeout(() => savePin(pin), 500); } });
+  notes.value = pin.notes || '';
+
+  const thumbs = h('div', { class: 'thumbs' });
+  for (const [i, m] of media.entries()) {
+    const blob = m.thumbId ? await getFileBlob(m.thumbId) : null;
+    const url = blob ? URL.createObjectURL(blob) : null;
+    if (url) S.urls.push(url);
+    const id = mediaLabel(pin, m, i);
+    thumbs.append(h('button', { class: 'thumb', onclick: () => viewMedia(pin, m) },
+      url ? h('img', { src: url, alt: id }) : h('div', { class: 'noimg' }, m.kind),
+      h('span', { class: 'thumb-id' }, id + (m.kind === 'video' && m.duration ? ' · ' + fmtDuration(m.duration) : '')),
+      m.caption ? h('span', { class: 'thumb-cap' }, m.caption) : null));
+  }
+
+  const actions = h('div', { class: 'media-actions' });
+  if (pin.type === 'S') {
+    actions.append(
+      h('button', { class: 'btn primary big', onclick: () => capture(pin, 'photo', { accept: 'image/*', capture: 'environment' }) }, '📷 Take photo'),
+      h('button', { class: 'btn', onclick: () => capture(pin, 'photo', { accept: 'image/*', multiple: true }) }, 'From library'));
+  } else if (pin.type === 'R') {
+    actions.append(h('button', { class: 'btn primary', onclick: () => capture(pin, 'pano', { accept: 'image/*' }) },
+      media.length ? 'Replace 360 image' : 'Import 360 image'),
+      h('p', { class: 'muted small' }, 'Transfer from the Theta to Photos with the RICOH THETA app first (JPEG, not RAW).'));
+  } else {
+    actions.append(
+      h('button', { class: 'btn primary', onclick: () => capture(pin, 'video', { accept: 'video/*', capture: 'environment' }) }, media.length ? 'Re-record' : '🎥 Record video'),
+      h('button', { class: 'btn', onclick: () => capture(pin, 'video', { accept: 'video/*' }) }, 'From library'));
+  }
+
+  panel.replaceChildren(
+    h('div', { class: 'panel-head', style: { borderColor: st.color } },
+      h('div', {}, h('div', { class: 'pin-id', style: { color: st.color } }, pinLabel(pin)),
+        h('div', { class: 'muted small' }, st.label + ' pin · ' + (S.sheets.find(s => s.id === pin.sheetId)?.name || ''))),
+      h('div', { class: 'spacer' }),
+      h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: closePin }, '✕')),
+    h('div', { class: 'panel-body' },
+      h('section', {}, h('h3', {}, pin.type === 'S' ? `Photos (${media.length})` : pin.type === 'R' ? '360 image' : 'Video'),
+        actions, media.length ? thumbs : h('p', { class: 'muted small' }, 'Nothing attached yet.')),
+      h('section', {}, h('h3', {}, 'Direction'), directionDial(pin)),
+      h('section', {}, h('h3', {}, 'Fields'), ...(fieldEls.length ? fieldEls : [h('p', { class: 'muted small' }, 'No fields. Add them under Job → Edit pin fields.')])),
+      h('section', {}, h('h3', {}, 'Notes'), notes),
+      h('p', { class: 'muted small' }, 'Tip: with this pin selected, drag it on the plan to move it.'),
+      h('button', { class: 'btn danger', onclick: async () => {
+        const n = pinMedia(pin).length;
+        if (!confirm(`Delete ${pinLabel(pin)}${n ? ` and its ${n} attached file(s)` : ''}? This cannot be undone.`)) return;
+        await deletePin(pin);
+        S.pins = S.pins.filter(p => p.id !== pin.id);
+        S.media = S.media.filter(m => m.pinId !== pin.id);
+        await touchJob();
+        closePin(); refreshPins();
+      } }, 'Delete pin')));
+}
+
+function mediaLabel(pin, m, index) {
+  return pin.type === 'S' ? `${pinLabel(pin)}-${index + 1}` : pinLabel(pin);
+}
+
+function directionDial(pin) {
+  const size = 150, c = size / 2, R = 58;
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${size} ${size}`);
+  svg.setAttribute('class', 'dial');
+  const mk = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+  svg.append(mk('circle', { cx: c, cy: c, r: R, fill: '#f6f8fa', stroke: '#c9d1d9', 'stroke-width': 2 }));
+  for (const [t, x, y] of [['plan top', c, 12]]) { const tx = mk('text', { x, y, 'text-anchor': 'middle', 'font-size': 10, fill: '#57606a' }); tx.textContent = t; svg.append(tx); }
+  const arrow = mk('g', {});
+  arrow.append(mk('line', { x1: c, y1: c, x2: c, y2: c - R + 8, stroke: PIN_STYLE[pin.type].color, 'stroke-width': 5, 'stroke-linecap': 'round' }));
+  arrow.append(mk('path', { d: `M ${c - 10} ${c - R + 18} L ${c} ${c - R + 2} L ${c + 10} ${c - R + 18} Z`, fill: PIN_STYLE[pin.type].color }));
+  svg.append(arrow, mk('circle', { cx: c, cy: c, r: 6, fill: '#24292f' }));
+  const label = h('span', { class: 'muted small' });
+  const update = () => {
+    arrow.style.display = pin.dir == null ? 'none' : '';
+    arrow.setAttribute('transform', `rotate(${pin.dir || 0} ${c} ${c})`);
+    label.textContent = pin.dir == null ? 'No direction set. Drag on the dial to set the camera direction.' : `${pin.dir}° from plan top`;
+  };
+  const setFrom = e => {
+    const r = svg.getBoundingClientRect();
+    const x = e.clientX - r.left - r.width / 2, y = e.clientY - r.top - r.height / 2;
+    let deg = Math.round((Math.atan2(x, -y) * 180 / Math.PI) / 5) * 5;
+    if (deg < 0) deg += 360;
+    pin.dir = deg % 360;
+    update(); S.viewer.invalidate();
+  };
+  let dragging = false;
+  svg.addEventListener('pointerdown', e => { dragging = true; svg.setPointerCapture(e.pointerId); setFrom(e); });
+  svg.addEventListener('pointermove', e => { if (dragging) setFrom(e); });
+  const end = () => { if (dragging) { dragging = false; savePin(pin); } };
+  svg.addEventListener('pointerup', end);
+  svg.addEventListener('pointercancel', end);
+  update();
+  return h('div', { class: 'dial-wrap' }, svg, h('div', {}, label,
+    h('button', { class: 'btn sm', onclick: () => { pin.dir = null; update(); S.viewer.invalidate(); savePin(pin); } }, 'Clear direction')));
+}
+
+async function capture(pin, kind, opts) {
+  const files = await pickFiles(opts); // must stay first: iOS only opens the picker from a tap
+  if (!files.length) return;
+  const existing = pinMedia(pin);
+  if (kind !== 'photo' && existing.length && !confirm('Replace the existing file on this pin?')) return;
+  const prog = files.length > 1 ? progress('Adding files') : null;
+  try {
+    if (kind !== 'photo') {
+      for (const m of existing) { await deleteMedia(m); S.media = S.media.filter(x => x.id !== m.id); }
+    }
+    let order = existing.length ? Math.max(...existing.map(m => m.order)) + 1 : 0;
+    for (const [i, f] of files.entries()) {
+      prog && prog.set(`Saving ${i + 1} of ${files.length}`, i / files.length);
+      const m = await addMedia(pin, f, kind, kind === 'photo' ? order++ : 0);
+      S.media.push(m);
+      if (kind === 'pano' && !isLikelyPano(m)) toast('This image is not 2:1. It may not be a 360 panorama.', 4000);
+    }
+    await touchJob();
+  } catch (e) {
+    console.error(e);
+    toast('Could not save file: ' + e.message, 5000);
+  } finally {
+    prog && prog.close();
+  }
+  refreshPins();
+  if (S.pin && S.pin.id === pin.id) renderPin();
+}
+
+async function viewMedia(pin, m) {
+  const blob = await getFileBlob(m.fileId);
+  if (!blob) { toast('File missing'); return; }
+  const url = URL.createObjectURL(blob);
+  const list = pinMedia(pin);
+  const idx = list.findIndex(x => x.id === m.id);
+  const id = mediaLabel(pin, m, idx);
+  let viewer = null;
+  let content;
+  if (m.kind === 'photo') content = h('div', { class: 'photo-view' }, h('img', { src: url, alt: id }));
+  else if (m.kind === 'video') content = h('video', { src: url, controls: true, playsinline: true, class: 'video-view' });
+  else content = h('div', { class: 'pano-view' }, h('div', { id: 'pano-' + m.id, style: { width: '100%', height: '100%' } }));
+
+  const cap = h('input', { type: 'text', value: m.caption || '', placeholder: 'Caption (optional)',
+    onchange: async e => { m.caption = e.target.value; await put('media', m); touchJob(); } });
+  const meta = h('div', { class: 'muted small' },
+    [m.name, m.width && m.height ? `${m.width}×${m.height}` : '', fmtBytes(m.size), m.duration ? fmtDuration(m.duration) : '',
+      m.lastModified ? 'Taken ' + fmtDate(m.lastModified) : ''].filter(Boolean).join(' · '));
+
+  const move = async dir => {
+    const j = idx + dir;
+    if (j < 0 || j >= list.length) return;
+    const a = list[idx], b = list[j];
+    [a.order, b.order] = [b.order, a.order];
+    await put('media', a); await put('media', b); touchJob();
+    close(); renderPin(); refreshPins();
+  };
+
+  const buttons = [];
+  if (m.kind === 'photo' && list.length > 1) {
+    buttons.push({ label: '← Earlier', onClick: () => move(-1) }, { label: 'Later →', onClick: () => move(1) });
+  }
+  buttons.push({ label: 'Delete', danger: true, onClick: async c => {
+    if (!confirm(`Delete ${id}?`)) return;
+    await deleteMedia(m);
+    S.media = S.media.filter(x => x.id !== m.id);
+    await touchJob();
+    c(); renderPin(); refreshPins();
+  } }, { label: 'Done', primary: true, onClick: c => c() });
+
+  const close = modal(id, h('div', {}, content, h('label', { class: 'field' }, h('span', {}, 'Caption'), cap), meta), buttons, {
+    full: true,
+    onClose: () => { if (viewer && viewer.destroy) try { viewer.destroy(); } catch (e) { /* ignore */ } URL.revokeObjectURL(url); },
+  });
+  if (m.kind === 'pano') {
+    if (window.pannellum) {
+      viewer = window.pannellum.viewer('pano-' + m.id, { type: 'equirectangular', panorama: url, autoLoad: true, showFullscreenCtrl: false, hfov: 100 });
+    } else document.getElementById('pano-' + m.id).append(h('img', { src: url, style: { width: '100%' } }));
+  }
+}
+
+/* ======================= Plans ======================= */
+
+async function importPlan() {
+  const files = await pickFiles({ accept: 'application/pdf,image/*' });
+  if (!files.length) return;
+  const file = files[0];
+  if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) return importPdf(file);
+  return importImage(file);
+}
+
+async function importImage(file) {
+  const prog = progress('Importing plan');
+  try {
+    prog.set('Reading image…');
+    const img = await normalizeImage(file);
+    const fid = await putFile(S.job.id, img.blob, { kind: 'plan' });
+    const sheet = { id: uid('s_'), jobId: S.job.id, name: (file.name || 'Plan').replace(/\.[^.]+$/, ''), order: S.sheets.length,
+      kind: 'image', sourceFileId: fid, overviewFileId: null, pageIndex: 0, width: img.width, height: img.height, created: Date.now() };
+    await put('sheets', sheet);
+    await touchJob();
+    S.sheets.push(sheet);
+    prog.close();
+    await showSheet(sheet);
+  } catch (e) {
+    prog.close();
+    console.error(e);
+    toast('Import failed: ' + e.message, 5000);
+  }
+}
+
+async function importPdf(file) {
+  const prog = progress('Reading PDF');
+  let doc;
+  try {
+    doc = await openPdf(file);
+  } catch (e) {
+    prog.close(); toast('Could not open PDF: ' + e.message, 5000); return;
+  }
+  const n = doc.numPages;
+  const pages = [];
+  for (let i = 0; i < n; i++) {
+    prog.set(`Preview ${i + 1} of ${n}`, i / n);
+    let url = null, w = 0, hh = 0;
+    try {
+      const r = await renderPdfPageImage(doc, i, { maxArea: 90_000, maxSide: 360, quality: 0.7 });
+      url = URL.createObjectURL(r.blob); w = r.width; hh = r.height;
+    } catch (e) { console.warn(e); }
+    pages.push({ i, url, w, h: hh, sel: n === 1, name: n === 1 ? file.name.replace(/\.pdf$/i, '') : `Page ${i + 1}` });
+  }
+  prog.close();
+
+  const grid = h('div', { class: 'page-grid' }, ...pages.map(p => {
+    const card = h('div', { class: 'page-card' + (p.sel ? ' sel' : '') });
+    const cb = h('input', { type: 'checkbox', checked: p.sel, onchange: e => { p.sel = e.target.checked; card.classList.toggle('sel', p.sel); } });
+    card.append(
+      h('div', { class: 'page-thumb', onclick: () => { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); } },
+        p.url ? h('img', { src: p.url }) : 'No preview'),
+      h('label', { class: 'chk' }, cb, `Page ${p.i + 1}`),
+      h('input', { type: 'text', value: p.name, placeholder: 'Sheet name', oninput: e => { p.name = e.target.value; } }),
+      h('div', { class: 'muted small' }, p.w ? `${(p.w / 72).toFixed(1)}″ × ${(p.h / 72).toFixed(1)}″` : ''));
+    return card;
+  }));
+
+  const cleanup = () => { for (const p of pages) p.url && URL.revokeObjectURL(p.url); doc.destroy(); };
+  modal(`Select plan sheets (${n} page${n > 1 ? 's' : ''})`, h('div', {},
+    h('p', { class: 'muted' }, 'Choose the pages you will place pins on, and name them (for example by sheet number).'), grid), [
+    { label: 'Cancel', onClick: c => { c(); cleanup(); } },
+    { label: 'Import selected', primary: true, onClick: async close => {
+      const chosen = pages.filter(p => p.sel);
+      if (!chosen.length) { toast('Select at least one page'); return; }
+      close();
+      const pr = progress('Importing plan sheets');
+      try {
+        const fid = await putFile(S.job.id, file, { kind: 'plan' });
+        let first = null;
+        for (const [k, p] of chosen.entries()) {
+          pr.set(`Rendering ${p.name} (${k + 1} of ${chosen.length})…`, k / chosen.length);
+          const ov = await renderPdfPageImage(doc, p.i);
+          const ovId = await putFile(S.job.id, ov.blob, { kind: 'overview' });
+          const sheet = { id: uid('s_'), jobId: S.job.id, name: p.name.trim() || `Page ${p.i + 1}`, order: S.sheets.length,
+            kind: 'pdf', sourceFileId: fid, pageIndex: p.i, overviewFileId: ovId, width: ov.width, height: ov.height, created: Date.now() };
+          await put('sheets', sheet);
+          S.sheets.push(sheet);
+          first = first || sheet;
+        }
+        await touchJob();
+        pr.close();
+        cleanup();
+        await showSheet(first);
+      } catch (e) {
+        pr.close(); cleanup();
+        console.error(e);
+        toast('Import failed: ' + e.message, 6000);
+        renderTabs();
+      }
+    } },
+  ], { wide: true });
+}
+
+function sheetMenu(sheet) {
+  const pins = S.pins.filter(p => p.sheetId === sheet.id).length;
+  const close = modal(sheet.name, h('div', {},
+    h('p', { class: 'muted' }, `${sheet.kind === 'pdf' ? `PDF page ${sheet.pageIndex + 1}` : 'Image'} · ${pins} pin(s)`),
+    h('div', { class: 'stack' },
+      h('button', { class: 'btn', onclick: async () => {
+        const name = prompt('Sheet name', sheet.name); if (!name) return;
+        sheet.name = name.trim(); await put('sheets', sheet); touchJob(); renderTabs(); close();
+      } }, 'Rename sheet'),
+      h('button', { class: 'btn', disabled: sheet.order === 0, onclick: async () => {
+        const i = S.sheets.indexOf(sheet); if (i <= 0) return;
+        [S.sheets[i - 1], S.sheets[i]] = [S.sheets[i], S.sheets[i - 1]];
+        for (const [k, s] of S.sheets.entries()) { s.order = k; await put('sheets', s); }
+        renderTabs(); close();
+      } }, 'Move left'),
+      h('button', { class: 'btn danger', onclick: async () => {
+        if (!confirm(`Delete sheet "${sheet.name}"${pins ? ` and its ${pins} pin(s) with all their photos` : ''}? This cannot be undone.`)) return;
+        await deleteSheet(sheet);
+        S.sheets = S.sheets.filter(s => s.id !== sheet.id);
+        S.pins = S.pins.filter(p => p.sheetId !== sheet.id);
+        S.media = await byIndex('media', 'jobId', S.job.id);
+        await touchJob();
+        close();
+        openJob(S.job.id);
+      } }, 'Delete sheet'))), []);
+}
+
+/* ======================= Job info & pin list ======================= */
+
+function editJobInfo() {
+  const j = S.job;
+  const keys = [['name', 'Job name'], ['reportTitle', 'Report title'], ['site', 'Site name'], ['address', 'Site address'],
+    ['projectNo', 'Project / job number'], ['preparedBy', 'Prepared by'], ['surveyDates', 'Survey date(s)']];
+  const v = Object.fromEntries(keys.map(([k]) => [k, j[k] || '']));
+  const body = h('div', {},
+    ...keys.map(([k, label]) => h('label', { class: 'field' }, h('span', {}, label),
+      h('input', { type: 'text', value: v[k], oninput: e => { v[k] = e.target.value; } }))),
+    h('div', { class: 'stack' },
+      h('button', { class: 'btn', onclick: async () => {
+        const nf = await editFields(`Pin fields — ${j.name}`, j.fields);
+        if (!nf) return;
+        j.fields = nf; await touchJob(); if (S.pin) renderPin(); toast('Pin fields updated');
+      } }, `Edit pin fields (${j.fields.length})`),
+      h('button', { class: 'btn danger', onclick: async () => {
+        const typed = prompt(`Delete the whole job "${j.name}" with all plans, pins and photos from this iPad?\n\nType DELETE to confirm.`);
+        if (typed !== 'DELETE') return;
+        await deleteJob(j.id); close(); showHome();
+      } }, 'Delete job')));
+  const close = modal('Job details', body, [
+    { label: 'Cancel', onClick: c => c() },
+    { label: 'Save', primary: true, onClick: async c => {
+      if (!v.name.trim()) { toast('Job name is required'); return; }
+      for (const [k] of keys) j[k] = v[k].trim();
+      await touchJob();
+      document.querySelector('.job-title').textContent = j.name;
+      c();
+    } },
+  ]);
+}
+
+function showPinList() {
+  const counts = mediaCounts();
+  const sheetName = id => S.sheets.find(s => s.id === id)?.name || '?';
+  const order = { S: 0, R: 1, V: 2 };
+  const pins = [...S.pins].sort((a, b) => order[a.type] - order[b.type] || a.num - b.num);
+  const summary = p => S.job.fields.map(f => p.fields[f.key]).filter(v => v !== undefined && v !== '' && v !== false)
+    .map(v => (v === true ? '✓' : v)).join(' · ');
+  const body = pins.length ? h('div', { class: 'pin-list' }, ...pins.map(p => h('button', { class: 'pin-row', onclick: async () => {
+    close();
+    if (!S.sheet || S.sheet.id !== p.sheetId) await showSheet(S.sheets.find(s => s.id === p.sheetId));
+    S.viewer.centerOn(p.x, p.y, S.viewer.scale * 1);
+    openPin(p);
+  } },
+    h('span', { class: 'pin-chip', style: { background: PIN_STYLE[p.type].color } }, pinLabel(p)),
+    h('span', { class: 'grow' }, h('span', {}, summary(p) || h('em', { class: 'muted' }, 'no fields')),
+      p.notes ? h('div', { class: 'muted small ellipsis' }, p.notes) : null),
+    h('span', { class: 'muted small' }, sheetName(p.sheetId)),
+    h('span', { class: 'muted small' }, `${counts[p.id] || 0} file(s)`)))) : h('p', { class: 'muted' }, 'No pins yet.');
+  const close = modal(`Pins (${pins.length})`, body, [{ label: 'Done', primary: true, onClick: c => c() }], { wide: true });
+}
+
+/* ======================= Boot ======================= */
+
+async function boot() {
+  try {
+    await openDB();
+    await ensureTemplates();
+  } catch (e) {
+    root.replaceChildren(h('div', { class: 'empty' }, 'Storage is unavailable in this browser mode (private browsing?). ' + e.message));
+    return;
+  }
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    navigator.serviceWorker.register('./sw.js').catch(e => console.warn('SW registration failed', e));
+  }
+  let last = null;
+  try { last = localStorage.getItem('spp:lastJob'); } catch (e) { /* ignore */ }
+  if (last && await get('jobs', last)) openJob(last);
+  else showHome();
+}
+
+window.addEventListener('error', e => console.error(e.error || e.message));
+boot();
+
+// Exposed for automated testing only.
+window.__spp = { S, openJob, showHome };
