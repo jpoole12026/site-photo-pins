@@ -7,7 +7,7 @@ import { prepareExport, savePart, importParts, PART_LIMIT, renumberJob } from '.
 import { buildReport, computeSections, estimatePages, REDUCTIONS } from './report.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.3.0';
+export const APP_VERSION = '0.3.1';
 const root = document.getElementById('app');
 
 const S = {
@@ -65,7 +65,8 @@ async function showHome() {
         est ? `Storage used: ${fmtBytes(est.usage)} of ${fmtBytes(est.quota)} available to this app. ` : '',
         persisted ? 'Storage is marked persistent.' : 'Storage not marked persistent by the browser.',
         ' ', standalone ? 'Running as Home Screen app.' : 'Running in a browser tab: install to Home Screen.',
-        h('br'), `Version ${APP_VERSION}`)));
+        h('br'), `Version ${APP_VERSION} `,
+        h('button', { class: 'btn sm', onclick: checkForUpdate }, 'Check for update'))));
 }
 
 async function newJob() {
@@ -828,6 +829,18 @@ async function importFlow() {
     prog.close(); console.error(e);
     modal('Import failed', h('p', {}, e.message), [{ label: 'OK', primary: true, onClick: c => c() }]);
   }
+}
+
+async function checkForUpdate() {
+  if (!('serviceWorker' in navigator)) { toast('Updates not supported here'); return; }
+  const reg = await navigator.serviceWorker.getRegistration();
+  if (!reg) { location.reload(); return; }
+  toast('Checking for update…');
+  try { await reg.update(); } catch (e) { toast('Could not reach the update server (offline?)'); return; }
+  const w = reg.installing || reg.waiting;
+  if (!w) { toast(`You have the latest version (${APP_VERSION})`); return; }
+  toast('Downloading update…', 8000);
+  // controllerchange (registered at boot) reloads the app once the new version takes over.
 }
 
 /* ======================= Boot ======================= */

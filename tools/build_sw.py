@@ -29,7 +29,8 @@ const CACHE = 'spp-{version}';
 const ASSETS = {json.dumps(['./'] + ['./' + f for f in files], indent=0)};
 
 self.addEventListener('install', e => {{
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  // cache: 'reload' skips the browser's HTTP cache so a new version never caches stale files
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS.map(u => new Request(u, {{ cache: 'reload' }})))).then(() => self.skipWaiting()));
 }});
 
 self.addEventListener('activate', e => {{
