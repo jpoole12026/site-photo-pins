@@ -7,7 +7,7 @@ import { prepareExport, savePart, importParts, PART_LIMIT, renumberJob } from '.
 import { buildReport, computeSections, estimatePages, REDUCTIONS } from './report.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, migrateIdLabels, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.3.3';
+export const APP_VERSION = '0.3.4';
 const root = document.getElementById('app');
 
 const S = {
@@ -769,8 +769,8 @@ function showReportReady(file, pages) {
   let url = URL.createObjectURL(file);
   modal('Report ready', h('div', {},
     h('p', {}, `${file.name} · ${pages} pages · ${fmtBytes(file.size)}`),
-    h('p', { class: 'muted' }, 'Save to Files, or share it by email or to OneDrive. Preview opens it in a new view where you can also print.')), [
-    { label: 'Preview', onClick: () => { window.open(url, '_blank'); } },
+    h('p', { class: 'muted' }, 'Use Save / Share to email it or save it to Files. Preview / Print is for viewing and printing only: files shared from inside the preview lose their name.')), [
+    { label: 'Preview / Print', onClick: () => { window.open(url, '_blank'); } },
     { label: 'Save / Share', primary: true, onClick: async () => {
       try { await savePart(file); } catch (e) { toast('Could not save: ' + e.message, 6000); }
     } },

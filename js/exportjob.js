@@ -143,7 +143,8 @@ export async function prepareExport(job, appVersion, onProgress = () => {}) {
 export async function savePart(file) {
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try {
-      await navigator.share({ files: [file], title: file.name });
+      // Share the file alone: extra title/text items can make some apps (e.g. Outlook) ignore the file name.
+      await navigator.share({ files: [file] });
       return 'shared';
     } catch (e) {
       if (e && e.name === 'AbortError') return 'cancelled';
