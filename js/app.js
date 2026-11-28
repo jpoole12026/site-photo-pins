@@ -5,9 +5,10 @@ import { PlanViewer, PIN_STYLE, pinLabel, comparePins } from './viewer.js';
 import { addMedia, isLikelyPano, fmtBytes, fmtDuration } from './media.js';
 import { prepareExport, savePart, importParts, PART_LIMIT, renumberJob } from './exportjob.js';
 import { buildReport, computeSections, estimatePages, REDUCTIONS } from './report.js';
+import { buildHtmlReport } from './htmlreport.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, migrateIdLabels, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '0.3.5';
+export const APP_VERSION = '0.4.0';
 const root = document.getElementById('app');
 
 const S = {
@@ -747,6 +748,20 @@ async function reportFlow() {
     h('p', { class: 'muted' }, 'Letter size, portrait. Cover, a key plan and grid sections for each sheet, then one page per pin. Blank fields are left out. Larger scale = more pages but more readable plans.'),
     ...rows, h('p', {}, total)), [
     { label: 'Cancel', onClick: c => c() },
+    { label: 'HTML report (for PC)', onClick: async c => {
+      c();
+      const prog = progress('Building HTML report');
+      try {
+        const r = await buildHtmlReport(job, APP_VERSION, (t, f) => prog.set(t, f));
+        prog.close();
+        showSaveFiles('HTML report ready', [
+          `${r.summary.files} files, ${fmtBytes(r.summary.bytes)}. Save every part, then upload them to SharePoint.`,
+          'Readers download all parts, unzip them into the same folder, and double-click index.html (Edge or Chrome).',
+        ], r.parts);
+      } catch (e) {
+        prog.close(); console.error(e); toast('HTML report failed: ' + e.message, 7000);
+      }
+    } },
     { label: 'Generate PDF', primary: true, onClick: async c => {
       c();
       const prog = progress('Building report');
@@ -765,6 +780,21 @@ async function reportFlow() {
       openJobRefresh();
     } },
   ], { wide: true });
+}
+
+function showSaveFiles(title, lines, files) {
+  const saved = new Set();
+  const list = h('div', { class: 'stack' });
+  const render = () => list.replaceChildren(...files.map((f, i) => h('div', { class: 'list-row' },
+    h('div', { class: 'grow' }, h('strong', {}, files.length > 1 ? `Part ${i + 1} of ${files.length}` : 'File'),
+      h('div', { class: 'muted small' }, `${f.name} · ${fmtBytes(f.size)}`)),
+    saved.has(i) ? h('span', { class: 'ok' }, '✓ Saved') : null,
+    h('button', { class: 'btn' + (saved.has(i) ? '' : ' primary'), onclick: async () => {
+      try { const r = await savePart(f); if (r !== 'cancelled') { saved.add(i); render(); } }
+      catch (e) { toast('Could not save: ' + e.message, 6000); }
+    } }, saved.has(i) ? 'Save again' : 'Save / Share'))));
+  render();
+  modal(title, h('div', {}, ...lines.map(l => h('p', {}, l)), list), [{ label: 'Done', primary: true, onClick: c => c() }], { wide: true });
 }
 
 function showReportReady(file, pages) {
