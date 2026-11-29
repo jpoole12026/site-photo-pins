@@ -131,3 +131,12 @@ input, textarea, select { -webkit-user-select: text; user-select: text; font: in
 .warn-text { color: #9a6700; }
 .report-sheet { display: flex; gap: 14px; align-items: flex-start; padding: 10px 0; border-bottom: 1px solid #eaeef2; flex-wrap: wrap; }
 .grid-preview { border: 1px solid var(--line); border-radius: 4px; flex: none; }
+h3.sub { font-size: 14px; margin: 14px 0 6px; display: flex; align-items: center; gap: 8px; }
+.cam-ico { display: inline-block; width: 14px; height: 14px; background: #0e7c66; flex: none; }
+.cam-ico.cam-fixed { clip-path: polygon(10% 100%, 90% 100%, 90% 55%, 75% 55%, 100% 0, 0 0, 25% 55%, 10% 55%); }
+.cam-ico.cam-180 { border-radius: 14px 14px 0 0; height: 8px; margin-top: 4px; }
+.cam-ico.cam-360 { border-radius: 50%; box-shadow: inset 0 0 0 4px #0e7c66; background: #fff; }
+dl.spec { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 13px; margin: 8px 0; }
+dl.spec dt { color: var(--muted); } dl.spec dd { margin: 0; }
+.pin-row.last { background: #f0f7ff; }
+.cam-report { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 4px; }

@@ -44,7 +44,7 @@ function stamp(d = new Date()) {
 
 export async function buildHtmlReport(job, appVersion, onProgress = () => {}) {
   const sheets = (await byIndex('sheets', 'jobId', job.id)).sort((a, b) => a.order - b.order);
-  const pins = (await byIndex('pins', 'jobId', job.id)).sort(comparePins);
+  const pins = (await byIndex('pins', 'jobId', job.id)).filter(p => p.type !== 'C').sort(comparePins);
   const media = await byIndex('media', 'jobId', job.id);
   const mediaByPin = new Map();
   for (const m of media) { if (!mediaByPin.has(m.pinId)) mediaByPin.set(m.pinId, []); mediaByPin.get(m.pinId).push(m); }

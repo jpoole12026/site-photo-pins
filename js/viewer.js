@@ -8,14 +8,24 @@ export const PIN_STYLE = {
   S: { color: '#1f6feb', shape: 'circle', label: 'Photo' },
   R: { color: '#8250df', shape: 'diamond', label: '360' },
   V: { color: '#d4580b', shape: 'square', label: 'Video' },
+  C: { color: '#0e7c66', shape: 'camera', label: 'Camera' },
 };
 
+// Camera symbol outline in local coordinates (aim = up, -y). Shared by the app and the PDF report.
+export function cameraSymbolPath(camType, r) {
+  if (camType === '360') return null; // drawn as circles
+  if (camType === '180') return `M ${-r} 0 A ${r} ${r} 0 0 1 ${r} 0 Z`;
+  // fixed: body plus lens pointing toward the aim direction
+  const w = r * 0.8, hh = r * 0.55;
+  return `M ${-w} ${hh} L ${w} ${hh} L ${w} ${-hh * 0.2} L ${r * 0.55} ${-hh * 0.2} L ${r * 0.9} ${-r * 1.15} L ${-r * 0.9} ${-r * 1.15} L ${-r * 0.55} ${-hh * 0.2} L ${-w} ${-hh * 0.2} Z`;
+}
+
 export function pinLabel(pin) {
-  const n = String(pin.num).padStart(pin.type === 'S' ? 3 : 2, '0');
+  const n = String(pin.num).padStart(pin.type === 'S' || pin.type === 'C' ? 3 : 2, '0');
   return pin.code ? `${pin.type}-${pin.code}-${n}` : `${pin.type}-${n}`;
 }
 
-const TYPE_ORDER = { S: 0, R: 1, V: 2 };
+const TYPE_ORDER = { S: 0, R: 1, V: 2, C: 3 };
 // Sort pins: type, then person code (pins without a code first), then number.
 export function comparePins(a, b) {
   return TYPE_ORDER[a.type] - TYPE_ORDER[b.type] || (a.code || '').localeCompare(b.code || '') || a.num - b.num;
@@ -246,6 +256,7 @@ export class PlanViewer {
       if (p.x < -60 || p.y < -60 || p.x > this.vw + 60 || p.y > this.vh + 60) continue;
       const st = PIN_STYLE[pin.type];
       const sel = pin.id === this.selectedId;
+      if (pin.type === 'C') { this._drawCamera(ctx, pin, p, sel); continue; }
       // direction wedge
       if (pin.dir != null) {
         const a = (pin.dir - 90) * Math.PI / 180;
@@ -292,6 +303,34 @@ export class PlanViewer {
       ctx.fillStyle = '#111';
       ctx.fillText(label, lx + 4, p.y + 0.5);
     }
+  }
+
+  _drawCamera(ctx, pin, p, sel) {
+    const st = PIN_STYLE.C, r = PIN_R + 1;
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.fillStyle = st.color;
+    ctx.strokeStyle = sel ? '#ffd33d' : '#fff';
+    ctx.lineWidth = sel ? 4 : 2;
+    if (pin.camType === '360') {
+      ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.arc(0, 0, r * 0.45, 0, Math.PI * 2); ctx.fillStyle = '#fff'; ctx.fill();
+    } else {
+      ctx.rotate((pin.dir || 0) * Math.PI / 180);
+      const path = new Path2D(cameraSymbolPath(pin.camType, r));
+      ctx.fill(path); ctx.stroke(path);
+    }
+    ctx.restore();
+    const label = pinLabel(pin);
+    ctx.font = '600 12px -apple-system, system-ui, sans-serif';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    const tw = ctx.measureText(label).width;
+    const d = pin.dir || 0;
+    const left = pin.camType !== '360' && d > 20 && d < 160;
+    const lx = left ? p.x - r - 12 - tw : p.x + r + 5;
+    ctx.fillStyle = 'rgba(255,255,255,.92)'; ctx.fillRect(lx, p.y - 9, tw + 8, 18);
+    ctx.strokeStyle = st.color; ctx.lineWidth = 1; ctx.strokeRect(lx, p.y - 9, tw + 8, 18);
+    ctx.fillStyle = '#111'; ctx.fillText(label, lx + 4, p.y + 0.5);
   }
 
   hitPin(sx, sy) {

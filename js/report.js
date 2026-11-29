@@ -3,7 +3,8 @@
 import { PDFDocument, StandardFonts, rgb } from '../vendor/pdf-lib/pdf-lib.esm.min.js';
 import { byIndex, getFileBlob } from './db.js';
 import { openPdf, PdfSource, ImageSource, bitmapFromBlob, releaseCanvas } from './plansource.js';
-import { PIN_STYLE, pinLabel, comparePins } from './viewer.js';
+import { PIN_STYLE, pinLabel, comparePins, cameraSymbolPath } from './viewer.js';
+import { CAM_TYPES, CAM_ORDER, MODEL_FIELDS, camFieldsOf } from './cameras.js';
 
 // Page geometry (PDF points, 72 per inch). Top-left based helpers convert to PDF's bottom-left.
 const PW = 612, PH = 792, M = 36;
@@ -170,9 +171,26 @@ function fieldValue(v) {
 
 function mediaId(pin, index) { return pin.type === 'S' ? `${pinLabel(pin)}-${index + 1}` : pinLabel(pin); }
 
-export async function buildReport(job, { reductions, appVersion }, onProgress = () => {}) {
+// Rotate an SVG path made of M/L/A/Z commands by deg (clockwise, screen coordinates).
+function rotatePath(d, deg) {
+  const a = deg * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+  const t = d.trim().split(/\s+/);
+  const out = [];
+  const pt = (x, y) => { const X = +x, Y = +y; return `${(X * c - Y * s).toFixed(2)} ${(X * s + Y * c).toFixed(2)}`; };
+  for (let i = 0; i < t.length;) {
+    const cmd = t[i++];
+    if (cmd === 'M' || cmd === 'L') { out.push(cmd, pt(t[i], t[i + 1])); i += 2; }
+    else if (cmd === 'A') { out.push('A', t[i], t[i + 1], t[i + 2], t[i + 3], t[i + 4], pt(t[i + 5], t[i + 6])); i += 7; }
+    else out.push(cmd);
+  }
+  return out.join(' ');
+}
+
+export async function buildReport(job, { reductions, appVersion, mode = 'photo' }, onProgress = () => {}) {
+  const isCam = mode === 'camera';
   const sheets = (await byIndex('sheets', 'jobId', job.id)).sort((a, b) => a.order - b.order);
-  const allPins = await byIndex('pins', 'jobId', job.id);
+  const allPins = (await byIndex('pins', 'jobId', job.id)).filter(p => (p.type === 'C') === isCam);
+  const noun = isCam ? 'camera' : 'pin';
   const allMedia = await byIndex('media', 'jobId', job.id);
   const mediaByPin = new Map();
   for (const m of allMedia) { if (!mediaByPin.has(m.pinId)) mediaByPin.set(m.pinId, []); mediaByPin.get(m.pinId).push(m); }
@@ -219,6 +237,20 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
   function drawPin(page, pin, cx, cy, { r = 7, label = true, labelSize = 7 } = {}) {
     const st = PIN_STYLE[pin.type];
     const col = hex(st.color);
+    if (pin.type === 'C') {
+      const W = { color: col, borderColor: rgb(1, 1, 1), borderWidth: 1.2 };
+      if (pin.camType === '360') {
+        page.drawCircle({ x: cx, y: PH - cy, size: r * 1.1, ...W });
+        page.drawCircle({ x: cx, y: PH - cy, size: r * 0.45, color: rgb(1, 1, 1) });
+      } else page.drawSvgPath(rotatePath(cameraSymbolPath(pin.camType, r * 1.1), pin.dir || 0), { x: cx, y: PH - cy, ...W });
+      if (!label) return;
+      const text = pinLabel(pin), tw = width(text, labelSize, bold), d = pin.dir || 0;
+      const left = pin.camType !== '360' && d > 20 && d < 160;
+      const lx = left ? cx - r - 8 - tw - 4 : cx + r + 4;
+      rect(page, lx, cy - labelSize * 0.75, tw + 4, labelSize * 1.5, { color: rgb(1, 1, 1), opacity: 0.92, borderColor: col, borderWidth: 0.6 });
+      T(page, text, lx + 2, cy - labelSize * 0.45, labelSize, bold);
+      return;
+    }
     if (pin.dir != null && label) {
       const a1 = (pin.dir - 90 - 24) * Math.PI / 180, a2 = (pin.dir - 90 + 24) * Math.PI / 180, L = r + 13;
       page.drawSvgPath(`M 0 0 L ${L * Math.cos(a1)} ${L * Math.sin(a1)} A ${L} ${L} 0 0 1 ${L * Math.cos(a2)} ${L * Math.sin(a2)} Z`,
@@ -238,7 +270,7 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
 
   const pages = []; // { page, kind }
   const newPage = kind => { const page = doc.addPage([PW, PH]); pages.push({ page, kind }); return page; };
-  const title = job.reportTitle || 'Site Photo Documentation';
+  const title = isCam ? 'VSS Camera Layout' : (job.reportTitle || 'Site Photo Documentation');
   function header(page, heading, sub) {
     T(page, fit(`${title} · ${job.name}`, 8.5, CW - 10), M, M - 14, 8.5, font, GREY);
     if (heading) T(page, heading, M, M + 2, 16, bold);
@@ -269,7 +301,7 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
       // Key plan
       const kp = newPage('key');
       contents.push({ label: `Key plan — ${sheet.name}`, page: pages.length });
-      header(kp, `Key plan — ${sheet.name}`, `${pins.length} pins in ${grid.printed.length} section(s). Sections at ${REDUCTIONS.find(r => Math.abs(r.v - red) < 1e-6)?.label || ''} of the original sheet.`);
+      header(kp, `Key plan — ${sheet.name}`, `${pins.length} ${noun}s in ${grid.printed.length} section(s). Sections at ${REDUCTIONS.find(r => Math.abs(r.v - red) < 1e-6)?.label || ''} of the original sheet.`);
       const kScale = Math.min(CW / sheet.width, 430 / sheet.height);
       const kw = sheet.width * kScale, kh = sheet.height * kScale, kx = M + (CW - kw) / 2, ky = M + 46;
       kp.drawImage(ovImg, { x: kx, y: PH - ky - kh, width: kw, height: kh });
@@ -305,7 +337,7 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
         onProgress(`Plan ${sheet.name}: section ${c.label} (${k} of ${grid.printed.length})`, null);
         const pg = newPage('section');
         if (k === 1) contents.push({ label: `Plan sections — ${sheet.name}`, page: pages.length });
-        header(pg, `${sheet.name} — Section ${c.label}`, `${c.pins.length} pin(s) in this section · overlap with neighbors 0.5″ · not to scale`.replace('″', '"'));
+        header(pg, `${sheet.name} — Section ${c.label}`, `${c.pins.length} ${noun}(s) in this section · overlap with neighbors 0.5″ · not to scale`.replace('″', '"'));
         // inset key plan, top right
         const iw = 110, ih = Math.min(80, iw * sheet.height / sheet.width), isc = Math.min(iw / sheet.width, ih / sheet.height);
         const ix = PW - M - sheet.width * isc, iyy = M - 6;
@@ -335,10 +367,13 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
         if (R) tag(`${R} >`, M + PLAN_W - 24, PLAN_TOP + PLAN_H / 2);
         // legend
         let lx = M;
-        for (const t of ['S', 'R', 'V']) {
-          drawPin(pg, { type: t, num: 0, dir: null }, lx + 6, PLAN_TOP + PLAN_H + 14, { r: 4.5, label: false });
-          T(pg, PIN_STYLE[t].label + ' pin', lx + 14, PLAN_TOP + PLAN_H + 10, 8, font, GREY);
-          lx += 70;
+        const legend = isCam
+          ? CAM_ORDER.map(k => [{ type: 'C', camType: k, num: 0, dir: 0 }, CAM_TYPES[k].label])
+          : ['S', 'R', 'V'].map(t => [{ type: t, num: 0, dir: null }, PIN_STYLE[t].label + ' pin']);
+        for (const [pp, text] of legend) {
+          drawPin(pg, pp, lx + 6, PLAN_TOP + PLAN_H + 14, { r: 4.5, label: false });
+          T(pg, text, lx + 14, PLAN_TOP + PLAN_H + 10, 8, font, GREY);
+          lx += isCam ? 95 : 70;
         }
       }
     } finally {
@@ -346,6 +381,7 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
     }
   }
 
+  if (!isCam) {
   // ---- pin pages
   const fieldsOf = pin => job.fields.map(f => ({ label: f.label, value: fieldValue(pin.fields[f.key]) })).filter(f => f.value);
   const srcCache = new Map();
@@ -466,6 +502,91 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
   }
   for (const s of srcCache.values()) s.destroy();
   if (firstPinPage) contents.push({ label: 'Pin pages (photo, 360, video)', page: firstPinPage });
+  } else {
+    // ---- camera schedule
+    const cams = [...allPins].sort(comparePins);
+    const camFields = camFieldsOf(job);
+    const cols = [
+      { h: 'Camera ID', w: 64 }, { h: 'Type', w: 36 }, { h: 'Model / Detail (part no.)', w: 142 },
+      { h: 'Location', w: 104 }, { h: 'Mounting accessory', w: 124 }, { h: 'Plan / section', w: 70 },
+    ];
+    const cellLines = (text, w, f = font) => wrap(String(text ?? ''), 8, w - 6, f);
+    const loc = c => camFields.map(f => [f.label, c.fields[f.key]]).filter(([, v]) => v !== '' && v != null && v !== false)
+      .map(([l, v]) => `${l}: ${v === true ? 'Yes' : v}`).join('\n');
+    let pg = null, y = 0;
+    const headRow = () => {
+      let x = M;
+      rect(pg, M, y, CW, 16, { color: rgb(0.93, 0.95, 0.97) });
+      for (const c of cols) { T(pg, c.h, x + 3, y + 4, 8, bold); x += c.w; }
+      y += 18;
+    };
+    const newSched = () => { pg = newPage('schedule'); header(pg, 'Camera schedule', `${cams.length} cameras`); y = M + 44; headRow(); };
+    newSched();
+    contents.push({ label: 'Camera schedule', page: pages.length });
+    for (const c of cams) {
+      const m = c.model || {};
+      const home = pinHome.get(c.id);
+      const cells = [
+        cellLines(pinLabel(c), cols[0].w, bold),
+        cellLines(CAM_TYPES[c.camType]?.short || '', cols[1].w),
+        [...cellLines(m.model || 'No model', cols[2].w), ...cellLines(m.detail ? `Part no. ${m.detail}` : 'Part no. not set', cols[2].w)],
+        cellLines(loc(c) || '—', cols[3].w),
+        cellLines(c.mountAcc || '—', cols[4].w),
+        cellLines([sheetById.get(c.sheetId)?.name || '', home ? `Section ${home.section}` : ''].filter(Boolean).join('\n'), cols[5].w),
+      ];
+      const noteLines = c.notes && c.notes.trim() ? wrap('Notes: ' + c.notes.trim(), 7.5, CW - 70) : [];
+      const rh = Math.max(...cells.map(l => l.length)) * 10 + 6 + noteLines.length * 9.5;
+      if (y + rh > PH - 44) { newSched(); }
+      let x = M;
+      cells.forEach((lines, i) => {
+        lines.forEach((ln, k) => T(pg, ln, x + 3, y + 3 + k * 10, 8, i === 0 ? bold : font, i === 2 && k >= lines.length - 1 && !m.detail ? GREY : BLACK));
+        x += cols[i].w;
+      });
+      noteLines.forEach((ln, k) => T(pg, ln, M + 67, y + rh - 6 - (noteLines.length - k) * 9.5 + 2, 7.5, font, GREY));
+      drawPin(pg, c, M + cols[0].w - 10, y + 7, { r: 4, label: false });
+      y += rh;
+      line(pg, M, y, PW - M, y, { thickness: 0.5, color: LIGHT });
+    }
+
+    // ---- camera models used
+    const byModel = new Map();
+    for (const c of cams) {
+      const key = (c.model && (c.model.model + '|' + (c.model.detail || ''))) || 'none';
+      if (!byModel.has(key)) byModel.set(key, { model: c.model || {}, cams: [] });
+      byModel.get(key).cams.push(c);
+    }
+    pg = newPage('models');
+    contents.push({ label: 'Camera models', page: pages.length });
+    header(pg, 'Camera models', `${byModel.size} model(s) used`);
+    y = M + 44;
+    for (const { model: m, cams: list } of byModel.values()) {
+      const accCount = new Map();
+      for (const c of list) if (c.mountAcc) accCount.set(c.mountAcc, (accCount.get(c.mountAcc) || 0) + 1);
+      const specRows = MODEL_FIELDS.map(([k, l]) => [l, m[k] || '—']);
+      const idLines = wrap(list.map(pinLabel).join(', '), 8.5, CW - 110);
+      const need = 40 + specRows.length * 12 + idLines.length * 11 + (accCount.size ? 14 + accCount.size * 11 : 0) + 16;
+      if (y + need > PH - 44) { pg = newPage('models'); header(pg, 'Camera models (continued)'); y = M + 44; }
+      drawPin(pg, { type: 'C', camType: m.type || list[0].camType, dir: 0, num: 0 }, M + 7, y + 7, { r: 5, label: false });
+      T(pg, fit(`${m.model || 'No model'}${m.manufacturer ? ' · ' + m.manufacturer : ''}`, 11, CW - 120, bold), M + 20, y, 11, bold);
+      const qty = `Qty ${list.length}`;
+      T(pg, qty, PW - M - width(qty, 11, bold), y, 11, bold);
+      y += 18;
+      for (const [l, v] of specRows) {
+        T(pg, l, M + 20, y, 8.5, font, GREY);
+        T(pg, fit(v, 8.5, CW - 140), M + 130, y, 8.5);
+        y += 12;
+      }
+      if (accCount.size) {
+        T(pg, 'Mounting accessories', M + 20, y + 2, 8.5, font, GREY);
+        for (const [acc, n] of accCount) { T(pg, fit(`${n} × ${acc}`, 8.5, CW - 140), M + 130, y + 2, 8.5); y += 11; }
+        y += 3;
+      }
+      T(pg, 'Camera IDs', M + 20, y + 2, 8.5, font, GREY);
+      idLines.forEach((ln, k) => T(pg, ln, M + 130, y + 2 + k * 11, 8.5));
+      y += idLines.length * 11 + 10;
+      line(pg, M, y, PW - M, y, { thickness: 0.6, color: LIGHT }); y += 12;
+    }
+  }
 
   // ---- cover
   {
@@ -485,13 +606,16 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
     y += 14;
     line(pg, M, y, PW - M, y, { thickness: 0.8, color: LIGHT }); y += 16;
     const cnt = t => allPins.filter(p => p.type === t).length;
-    const photos = allMedia.filter(m => m.kind === 'photo').length;
+    const photos = allMedia.filter(m => m.kind === 'photo' && allPins.some(p => p.id === m.pinId)).length;
     T(pg, 'Summary', M, y, 12, bold); y += 20;
-    for (const [t, text] of [['S', `${cnt('S')} photo pins · ${photos} photos`], ['R', `${cnt('R')} 360 pins`], ['V', `${cnt('V')} video pins`]]) {
-      drawPin(pg, { type: t, num: 0, dir: null }, M + 7, y + 5, { r: 5.5, label: false });
+    const summary = isCam
+      ? CAM_ORDER.map(k => [{ type: 'C', camType: k, num: 0, dir: 0 }, `${allPins.filter(p => p.camType === k).length} ${CAM_TYPES[k].label.toLowerCase()}s`])
+      : [['S', `${cnt('S')} photo pins · ${photos} photos`], ['R', `${cnt('R')} 360 pins`], ['V', `${cnt('V')} video pins`]].map(([t, x]) => [{ type: t, num: 0, dir: null }, x]);
+    for (const [pp, text] of summary) {
+      drawPin(pg, pp, M + 7, y + 5, { r: 5.5, label: false });
       T(pg, text, M + 20, y, 11); y += 20;
     }
-    T(pg, `${activeSheets.length} plan sheet(s) with pins`, M + 20, y, 11); y += 30;
+    T(pg, `${activeSheets.length} plan sheet(s) with ${noun}s`, M + 20, y, 11); y += 30;
     T(pg, 'Contents', M, y, 12, bold); y += 20;
     for (const c of contents) {
       T(pg, c.label, M, y, 10.5);
@@ -499,7 +623,8 @@ export async function buildReport(job, { reductions, appVersion }, onProgress = 
       T(pg, pn, PW - M - width(pn, 10.5), y, 10.5, font, GREY);
       y += 16;
     }
-    T(pg, 'Photo IDs (for example S-001-2) match the pin numbers on the plan sections and the file names in the job export.', M, PH - 80, 8.5, font, GREY);
+    T(pg, isCam ? 'Camera IDs on the plan sections match the camera schedule. Symbols show camera type and aim; coverage is not drawn.'
+      : 'Photo IDs (for example S-001-2) match the pin numbers on the plan sections and the file names in the job export.', M, PH - 80, 8.5, font, GREY);
   }
 
   // ---- footers

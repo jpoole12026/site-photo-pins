@@ -79,7 +79,7 @@ export async function prepareExport(job, appVersion, onProgress = () => {}) {
     const pin = pinById.get(m.pinId);
     const k = (indexInPin.get(pin.id) || 0) + 1;
     indexInPin.set(pin.id, k);
-    const label = pin.type === 'S' ? `${pinLabel(pin)}-${k}` : pinLabel(pin);
+    const label = pin.type === 'S' || pin.type === 'C' ? `${pinLabel(pin)}-${k}` : pinLabel(pin);
     m._label = label;
     if (m.thumbId) add(m.thumbId, `thumbs/${label}.jpg`, 'thumb', 0);
     add(m.fileId, `media/${label}.${extFor(m.mime, m.name, m.kind === 'video' ? 'mov' : 'jpg')}`, m.kind, 1);

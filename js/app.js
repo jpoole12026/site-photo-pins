@@ -7,9 +7,10 @@ import { prepareExport, savePart, importParts, PART_LIMIT, renumberJob } from '.
 import { buildReport, computeSections, estimatePages, REDUCTIONS } from './report.js';
 import { buildHtmlReport } from './htmlreport.js';
 import { generateTestJob } from './testjob.js';
+import { CAM_TYPES, MODEL_FIELDS, camFieldsOf, manageModels, chooseModel, getModels, modelTitle, cameraRows, toCsv } from './cameras.js';
 import { ensureTemplates, migrateFields, migrateRoomSticky, migrateIdLabels, cloneFields, editFields, manageTemplates, fieldInputs } from './fields.js';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 const root = document.getElementById('app');
 
 const S = {
@@ -40,7 +41,7 @@ async function showHome() {
         h('div', { class: 'job-name' }, j.name),
         h('div', { class: 'muted' }, [j.site, j.projectNo].filter(Boolean).join(' · ') || '—'),
         h('div', { class: 'muted small' },
-          `${count('S')} photo pins · ${count('R')} 360 · ${count('V')} video · ${media.length} files · ${fmtBytes(bytes)}`),
+          `${count('S')} photo pins · ${count('R')} 360 · ${count('V')} video · ${count('C')} cameras · ${media.length} files · ${fmtBytes(bytes)}`),
         h('div', { class: 'muted small' }, 'Updated ' + fmtDate(j.updated)),
         h('div', { class: 'small ' + (j.exportedAt && j.exportedAt >= j.updated ? 'ok' : 'warn-text') },
           j.exportedAt ? (j.exportedAt >= j.updated ? 'Exported ' + fmtDate(j.exportedAt) : 'Changed since last export (' + fmtDate(j.exportedAt) + ')')
@@ -53,6 +54,7 @@ async function showHome() {
       h('h1', {}, 'Site Photo Pins'),
       h('div', { class: 'spacer' }),
       h('button', { class: 'btn', onclick: importFlow }, 'Import job'),
+      h('button', { class: 'btn', onclick: () => manageModels() }, 'Camera models'),
       h('button', { class: 'btn', onclick: () => manageTemplates() }, 'Field templates'),
       h('button', { class: 'btn primary', onclick: newJob }, '+ New job')),
     h('main', { class: 'home' },
@@ -145,6 +147,8 @@ async function openJob(jobId, sheetId) {
     h('div', { class: 'toolbar', id: 'toolbar' },
       ...['S', 'R', 'V'].map(t => h('button', { class: 'tool tool-' + t, 'data-type': t, onclick: () => setMode(S.mode === t ? null : t) },
         h('span', { class: 'swatch', style: { background: PIN_STYLE[t].color } }), '+ ' + PIN_STYLE[t].label + ' pin')),
+      h('button', { class: 'tool tool-C', 'data-type': 'C', onclick: startCamera },
+        h('span', { class: 'swatch', style: { background: PIN_STYLE.C.color } }), '+ Camera'),
       h('div', { class: 'tool-sep' }),
       h('button', { class: 'tool', onclick: () => S.viewer && S.viewer.fit() }, 'Fit'),
       h('label', { class: 'fade' }, 'Plan',
@@ -234,7 +238,8 @@ function updateMode() {
   const bar = document.getElementById('mode-bar');
   if (!bar) return;
   if (S.mode) {
-    bar.replaceChildren(h('span', {}, `Tap the plan to place a ${PIN_STYLE[S.mode].label} pin`),
+    const what = S.mode === 'C' && S.placeModel ? `${CAM_TYPES[S.placeModel.type].short} camera: ${S.placeModel.model}` : `${PIN_STYLE[S.mode].label} pin`;
+    bar.replaceChildren(h('span', {}, `Tap the plan to place: ${what}`),
       h('button', { class: 'btn sm', onclick: () => setMode(null) }, 'Cancel'));
     bar.classList.add('show');
   } else bar.classList.remove('show');
@@ -263,14 +268,32 @@ async function createPin(type, pt) {
   if (!code) { toast('Pin not placed: initials are needed'); setMode(null); return; }
   const num = Math.max(0, ...S.pins.filter(p => p.type === type && (p.code || '') === code).map(p => p.num)) + 1;
   const fields = {};
-  for (const f of job.fields) if (f.sticky && job.sticky[f.key] != null && job.sticky[f.key] !== '') fields[f.key] = job.sticky[f.key];
+  const isCam = type === 'C';
+  const defs = isCam ? camFieldsOf(job) : job.fields;
+  const sticky = isCam ? (job.camSticky = job.camSticky || {}) : job.sticky;
+  for (const f of defs) if (f.sticky && sticky[f.key] != null && sticky[f.key] !== '') fields[f.key] = sticky[f.key];
   const pin = { id: uid('p_'), jobId: job.id, sheetId: S.sheet.id, type, code, num,
     x: pt.x, y: pt.y, dir: null, fields, notes: '', created: Date.now(), updated: Date.now() };
+  if (isCam) {
+    const m = S.placeModel;
+    pin.camType = m.type; pin.modelId = m.id; pin.model = JSON.parse(JSON.stringify(m)); pin.mountAcc = '';
+    if (m.type !== '360') pin.dir = 0;
+  }
   await put('pins', pin);
   await touchJob();
   S.pins.push(pin);
   setMode(null);
+  refreshPins();
   openPin(pin);
+}
+
+async function startCamera() {
+  if (S.mode === 'C') { setMode(null); return; }
+  if (!S.sheet) { toast('Import a plan first'); return; }
+  const m = await chooseModel(S.lastModelId);
+  if (!m) return;
+  S.placeModel = m; S.lastModelId = m.id;
+  setMode('C');
 }
 
 /* ======================= Pin panel ======================= */
@@ -310,6 +333,7 @@ function pinMedia(pin) {
 async function renderPin() {
   const pin = S.pin;
   if (!pin) return;
+  if (pin.type === 'C') return renderCamera(pin);
   revokeUrls();
   const panel = document.getElementById('pin-panel');
   const st = PIN_STYLE[pin.type];
@@ -388,8 +412,119 @@ async function renderPin() {
       } }, 'Delete pin')));
 }
 
+async function renderCamera(pin) {
+  revokeUrls();
+  const panel = document.getElementById('pin-panel');
+  const st = PIN_STYLE.C;
+  const m = pin.model || {};
+  const media = pinMedia(pin);
+  const camFields = camFieldsOf(S.job);
+  S.job.camSticky = S.job.camSticky || {};
+
+  const fieldEls = fieldInputs(camFields, pin.fields, async (f, val) => {
+    pin.fields[f.key] = val;
+    if (f.sticky) S.job.camSticky[f.key] = val;
+    await savePin(pin);
+  }, async (f, opt) => {
+    const jf = camFields.find(x => x.key === f.key);
+    if (jf && !(jf.options || []).includes(opt)) jf.options = [...(jf.options || []), opt];
+    pin.fields[f.key] = opt;
+    if (f.sticky) S.job.camSticky[f.key] = opt;
+    await savePin(pin); renderCamera(pin);
+    toast(`Added "${opt}" to ${f.label}`);
+  });
+
+  // Mounting accessory: the model's list, plus anything typed in
+  const accOpts = [...(m.mountAcc || [])];
+  if (pin.mountAcc && !accOpts.includes(pin.mountAcc)) accOpts.push(pin.mountAcc);
+  const acc = h('select', { onchange: async e => {
+    if (e.target.value === '__add__') {
+      const opt = (prompt('Mounting accessory (part number and name)') || '').trim();
+      if (!opt) { e.target.value = pin.mountAcc || ''; return; }
+      pin.model.mountAcc = [...(pin.model.mountAcc || []), opt];
+      const models = await getModels();
+      const lib = models.find(x => x.id === pin.modelId);
+      if (lib && !(lib.mountAcc || []).includes(opt)) { lib.mountAcc = [...(lib.mountAcc || []), opt]; await put('settings', { key: 'cameraModels', models }); }
+      pin.mountAcc = opt; await savePin(pin); renderCamera(pin);
+      toast('Added to this camera and to the model library');
+      return;
+    }
+    pin.mountAcc = e.target.value; await savePin(pin);
+  } }, h('option', { value: '' }, '—'), ...accOpts.map(o => h('option', { value: o, selected: pin.mountAcc === o }, o)),
+    h('option', { value: '__add__' }, '+ Add new accessory…'));
+
+  const notes = h('textarea', { rows: 3, placeholder: 'Notes (tap the keyboard mic to dictate)',
+    oninput: e => { pin.notes = e.target.value; clearTimeout(notesTimer); notesTimer = setTimeout(() => savePin(pin), 500); } });
+  notes.value = pin.notes || '';
+
+  const thumbs = h('div', { class: 'thumbs' });
+  for (const [i, md] of media.entries()) {
+    const blob = md.thumbId ? await getFileBlob(md.thumbId) : null;
+    const url = blob ? URL.createObjectURL(blob) : null;
+    if (url) S.urls.push(url);
+    const id = mediaLabel(pin, md, i);
+    thumbs.append(h('button', { class: 'thumb', onclick: () => viewMedia(pin, md) },
+      url ? h('img', { src: url, alt: id }) : h('div', { class: 'noimg' }, md.kind), h('span', { class: 'thumb-id' }, id)));
+  }
+
+  const changeModel = async () => {
+    const nm = await chooseModel(pin.modelId);
+    if (!nm) return;
+    pin.camType = nm.type; pin.modelId = nm.id; pin.model = JSON.parse(JSON.stringify(nm));
+    if (!(nm.mountAcc || []).includes(pin.mountAcc)) pin.mountAcc = '';
+    if (nm.type === '360') pin.dir = null; else if (pin.dir == null) pin.dir = 0;
+    await savePin(pin); refreshPins(); renderCamera(pin);
+  };
+  const reapply = async () => {
+    const lib = (await getModels()).find(x => x.id === pin.modelId);
+    if (!lib) { toast('This model is no longer in the library'); return; }
+    pin.model = JSON.parse(JSON.stringify(lib)); pin.camType = lib.type;
+    await savePin(pin); refreshPins(); renderCamera(pin); toast('Updated from the model library');
+  };
+
+  panel.replaceChildren(
+    h('div', { class: 'panel-head', style: { borderColor: st.color } },
+      h('div', {}, h('div', { class: 'pin-id', style: { color: st.color } }, pinLabel(pin)),
+        h('div', { class: 'muted small' }, (CAM_TYPES[pin.camType]?.label || 'Camera') + ' · ' + (S.sheets.find(x => x.id === pin.sheetId)?.name || ''))),
+      h('div', { class: 'spacer' }),
+      h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: closePin }, '✕')),
+    h('div', { class: 'panel-body' },
+      h('section', {}, h('h3', {}, 'Camera model'),
+        h('div', {}, h('strong', {}, m.model || 'No model'), m.manufacturer ? h('span', { class: 'muted' }, ' · ' + m.manufacturer) : null),
+        h('dl', { class: 'spec' }, ...MODEL_FIELDS.flatMap(([k, l]) => [h('dt', {}, l), h('dd', {}, m[k] || h('em', { class: 'muted' }, 'not set'))])),
+        h('div', { class: 'media-actions' },
+          h('button', { class: 'btn sm', onclick: changeModel }, 'Change model'),
+          h('button', { class: 'btn sm', onclick: reapply }, 'Re-apply library details'))),
+      h('section', {}, h('h3', {}, 'Mounting'),
+        h('label', { class: 'field' }, h('span', {}, 'Mounting accessory'), acc)),
+      pin.camType === '360' ? null : h('section', {}, h('h3', {}, 'Aim direction'), directionDial(pin)),
+      h('section', {}, h('h3', {}, 'Location'), ...(fieldEls.length ? fieldEls : [h('p', { class: 'muted small' }, 'No fields. Add them under Job → Edit camera fields.')])),
+      h('section', {}, h('h3', {}, 'Notes'), notes),
+      h('section', {}, h('h3', {}, `Site photos (${media.length}, optional)`),
+        h('div', { class: 'media-actions' },
+          h('button', { class: 'btn', onclick: () => capture(pin, 'photo', { accept: 'image/*', capture: 'environment' }) }, '📷 Take photo'),
+          h('button', { class: 'btn', onclick: () => capture(pin, 'photo', { accept: 'image/*', multiple: true }) }, 'From library')),
+        media.length ? thumbs : null),
+      h('p', { class: 'muted small' }, 'Tip: with this camera selected, drag it on the plan to move it.'),
+      h('button', { class: 'btn danger', onclick: async () => {
+        if (!confirm(`Delete camera ${pinLabel(pin)}? Camera IDs after it are renumbered.`)) return;
+        await deletePin(pin);
+        S.pins = S.pins.filter(p => p.id !== pin.id);
+        S.media = S.media.filter(x => x.pinId !== pin.id);
+        await renumberCameras(pin.code || '');
+        await touchJob();
+        closePin(); refreshPins();
+      } }, 'Delete camera')));
+}
+
+// Camera IDs close up immediately after a deletion (C-JP-001, 002, 003…).
+async function renumberCameras(code) {
+  const list = S.pins.filter(p => p.type === 'C' && (p.code || '') === code).sort((a, b) => a.num - b.num);
+  for (const [i, p] of list.entries()) if (p.num !== i + 1) { p.num = i + 1; await put('pins', p); }
+}
+
 function mediaLabel(pin, m, index) {
-  return pin.type === 'S' ? `${pinLabel(pin)}-${index + 1}` : pinLabel(pin);
+  return pin.type === 'S' || pin.type === 'C' ? `${pinLabel(pin)}-${index + 1}` : pinLabel(pin);
 }
 
 function directionDial(pin) {
@@ -652,6 +787,11 @@ function editJobInfo() {
         if (!nf) return;
         j.fields = nf; await touchJob(); if (S.pin) renderPin(); toast('Pin fields updated');
       } }, `Edit pin fields (${j.fields.length})`),
+      h('button', { class: 'btn', onclick: async () => {
+        const nf = await editFields(`Camera fields — ${j.name}`, camFieldsOf(j));
+        if (!nf) return;
+        j.camFields = nf; await touchJob(); if (S.pin) renderPin(); toast('Camera fields updated');
+      } }, `Edit camera fields (${camFieldsOf(j).length})`),
       h('button', { class: 'btn danger', onclick: async () => {
         const typed = prompt(`Delete the whole job "${j.name}" with all plans, pins and photos from this iPad?\n\nType DELETE to confirm.`);
         if (typed !== 'DELETE') return;
@@ -674,8 +814,9 @@ function showPinList() {
   const sheetName = id => S.sheets.find(s => s.id === id)?.name || '?';
   const order = { S: 0, R: 1, V: 2 };
   const pins = [...S.pins].sort(comparePins);
-  const summary = p => S.job.fields.map(f => p.fields[f.key]).filter(v => v !== undefined && v !== '' && v !== false)
-    .map(v => (v === true ? '✓' : v)).join(' · ');
+  const summary = p => [p.type === 'C' ? (p.model?.model || 'No model') : null,
+    ...(p.type === 'C' ? camFieldsOf(S.job) : S.job.fields).map(f => p.fields[f.key])]
+    .filter(v => v != null && v !== '' && v !== false).map(v => (v === true ? '✓' : v)).join(' · ');
   const body = pins.length ? h('div', { class: 'pin-list' }, ...pins.map(p => h('button', { class: 'pin-row', onclick: async () => {
     close();
     if (!S.sheet || S.sheet.id !== p.sheetId) await showSheet(S.sheets.find(s => s.id === p.sheetId));
@@ -694,11 +835,12 @@ function showPinList() {
 
 async function reportFlow() {
   const job = S.job;
-  if (!S.pins.length) { toast('Place some pins first'); return; }
+  if (!S.pins.length) { toast('Place some pins or cameras first'); return; }
   const { changed } = await renumberJob(job);
   if (changed) S.pins = await byIndex('pins', 'jobId', job.id);
   const pinsBySheet = new Map();
-  for (const p of S.pins) { if (!pinsBySheet.has(p.sheetId)) pinsBySheet.set(p.sheetId, []); pinsBySheet.get(p.sheetId).push(p); }
+  const cams = S.pins.filter(p => p.type === 'C');
+  for (const p of S.pins) { if (p.type === 'C') continue; if (!pinsBySheet.has(p.sheetId)) pinsBySheet.set(p.sheetId, []); pinsBySheet.get(p.sheetId).push(p); }
   const mediaByPin = new Map();
   for (const m of S.media) { if (!mediaByPin.has(m.pinId)) mediaByPin.set(m.pinId, []); mediaByPin.get(m.pinId).push(m); }
   const sheets = S.sheets.filter(s => (pinsBySheet.get(s.id) || []).length);
@@ -745,10 +887,41 @@ async function reportFlow() {
     draw();
   }
   updateTotal();
-  modal('Printable report', h('div', {},
-    h('p', { class: 'muted' }, 'Letter size, portrait. Cover, a key plan and grid sections for each sheet, then one page per pin. Blank fields are left out. Larger scale = more pages but more readable plans.'),
-    ...rows, h('p', {}, total)), [
-    { label: 'Cancel', onClick: c => c() },
+  const allRed = () => new Map(S.sheets.map(s => [s.id, reductions.get(s.id) ?? s.reduction ?? job.reduction ?? 0.5]));
+  const fileBase = () => {
+    const clean = t => (t || '').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_');
+    const d = new Date(), pad = x => String(x).padStart(2, '0');
+    return { base: [clean(job.projectNo), clean(job.name)].filter(Boolean).join('_') || 'Site_Photo', date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` };
+  };
+  const camSection = cams.length ? h('div', { class: 'cam-report' },
+    h('h3', { class: 'sub' }, h('span', { class: 'cam-ico cam-fixed' }), 'VSS camera layout'),
+    h('p', { class: 'muted' }, `${cams.length} camera(s) on ${new Set(cams.map(c => c.sheetId)).size} sheet(s). The camera report has the same cover, key plans and sections (camera symbols and IDs, no coverage), then a camera schedule and the models used. Section scale follows each sheet's setting above (1:2 if not set).`),
+    h('div', { class: 'media-actions' },
+      h('button', { class: 'btn primary', onclick: async () => {
+        closeReport();
+        const prog = progress('Building camera report');
+        await keepAwake(true); const t0 = Date.now();
+        try {
+          const r = await buildReport(job, { reductions: allRed(), appVersion: APP_VERSION, mode: 'camera' }, (t, f) => prog.set(t, f));
+          prog.close(); keepAwake(false);
+          const { base, date } = fileBase();
+          showReportReady(new File([r.bytes], `${base}_Camera_Layout_${date}.pdf`, { type: 'application/pdf' }), r.pages, Math.round((Date.now() - t0) / 1000));
+        } catch (e) { prog.close(); keepAwake(false); console.error(e); toast('Camera report failed: ' + e.message, 7000); }
+      } }, 'Camera report (PDF)'),
+      h('button', { class: 'btn', onclick: async () => {
+        const red = allRed();
+        const home = new Map();
+        for (const sh of S.sheets) {
+          const list = cams.filter(c => c.sheetId === sh.id);
+          if (list.length) for (const cell of computeSections(sh, list, red.get(sh.id)).printed) for (const c of cell.pins) home.set(c.id, cell.label);
+        }
+        const labelled = [...cams].sort(comparePins).map(c => ({ ...c, label: pinLabel(c) }));
+        const csv = toCsv(cameraRows(job, labelled, id => S.sheets.find(x => x.id === id)?.name || '', c => home.get(c.id) || ''));
+        const { base, date } = fileBase();
+        showSaveFiles('Camera schedule ready', ['One row per camera with all model and location details. Opens in Excel.'],
+          [new File([csv], `${base}_Camera_Schedule_${date}.csv`, { type: 'text/csv' })]);
+      } }, 'Camera schedule (CSV)'))) : null;
+  const photoButtons = rows.length ? [
     { label: 'HTML report (for PC)', onClick: async c => {
       c();
       const prog = progress('Building HTML report');
@@ -783,8 +956,12 @@ async function reportFlow() {
         prog.close(); console.error(e); toast('Report failed: ' + e.message, 7000);
       }
       openJobRefresh();
-    } },
-  ], { wide: true });
+    } }] : [];
+  const closeReport = modal('Reports', h('div', {},
+    rows.length ? h('h3', { class: 'sub' }, 'Photo report') : null,
+    rows.length ? h('p', { class: 'muted' }, 'Letter size, portrait. Cover, a key plan and grid sections for each sheet, then one page per pin. Blank fields are left out. Larger scale = more pages but more readable plans.') : null,
+    ...rows, rows.length ? h('p', {}, total) : null, camSection),
+    [{ label: 'Cancel', onClick: c => c() }, ...photoButtons], { wide: true });
 }
 
 function showSaveFiles(title, lines, files) {
